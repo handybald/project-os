@@ -59,7 +59,10 @@ class TaskManager:
     @contextmanager
     def _lock(self) -> Iterator[None]:
         self.dir.mkdir(parents=True, exist_ok=True)
-        lock_path = self.dir / ".lock"
+        # Lock lives in the git-ignored .projectos/runtime/ so it never shows up in `git status`.
+        runtime = self.project.root / ".projectos" / "runtime"
+        runtime.mkdir(parents=True, exist_ok=True)
+        lock_path = runtime / "tasks.lock"
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)

@@ -97,7 +97,10 @@ def head(path: Path) -> str:
 
 
 def branch_name(task_id: str, title: str, task_type: str = "feature") -> str:
-    slug = _SLUG_RE.sub("-", title.lower()).strip("-")[:40].strip("-") or "work"
+    slug = _SLUG_RE.sub("-", title.lower()).strip("-")
+    if len(slug) > 40:
+        slug = slug[:41].rsplit("-", 1)[0]
+    slug = slug.strip("-") or "work"
     return f"{BRANCH_PREFIX.get(task_type, 'feature')}/{task_id}-{slug}"
 
 

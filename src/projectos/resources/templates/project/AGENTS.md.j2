@@ -13,4 +13,16 @@ Before changing anything:
 6. Report results in the structured format requested by the invoking prompt. Do not claim tests
    pass unless you ran them.
 
+## Where to write things (keep the repository clean)
+
+- Durable project knowledge: update the existing file in `{{ mgmt }}/Knowledge/` (Architecture,
+  Product, Integrations, Testing, Runbooks/). Edit in place; do not create parallel documents.
+- Task plans, notes, results and summaries: the task directory `{{ mgmt }}/Tasks/<ID>/`.
+- Decisions: `{{ mgmt }}/Decisions/`.
+- Logs, transcripts, scratch output: nowhere in the repository (Project OS keeps run logs in its
+  state directory).
+- Never create new `*_SUMMARY.md`, `*_PLAN.md`, `NOTES.md`, `TODO.md`, session logs, or similar
+  files in the repository root or source directories. Create a new document only when it has a
+  clear, lasting purpose and no existing file covers it. Keep documentation short.
+
 Accepted decisions: `{{ mgmt }}/Decisions/`. Runbooks: `{{ mgmt }}/Knowledge/Runbooks/`.

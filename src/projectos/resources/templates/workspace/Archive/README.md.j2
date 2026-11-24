@@ -1,0 +1,9 @@
+# Archive
+
+Historical documents removed from project repositories by `pos knowledge consolidate --apply`.
+
+- One folder per project: `Archive/<project>/{AI-Sessions,Legacy-Docs,Superseded-Plans,Consolidation-Reports}`.
+- `Archive/<project>/manifest.yaml` records the original path, checksum, classification, reason,
+  extracted knowledge and timestamp of every archived file. Restore with
+  `pos knowledge restore <project> <ARCHIVE-ID>`.
+- Archived files are history, not current truth. They are never included in agent context.

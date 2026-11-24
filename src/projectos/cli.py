@@ -1075,6 +1075,119 @@ def workflows() -> None:
         console.print(f"[bold]{name}[/bold] v{wf.version} — {wf.description}")
 
 
+# =============================================================== knowledge
+knowledge_app = typer.Typer(
+    help="Consolidate legacy/AI-generated docs into project knowledge (dry-run by default).",
+    no_args_is_help=True,
+)
+app.add_typer(knowledge_app, name="knowledge")
+
+
+@knowledge_app.command("scan")
+def knowledge_scan(
+    project: str,
+    exclude: list[str] = typer.Option([], "--exclude", help="Glob to skip (repeatable)."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Read-only deterministic scan and classification of documentation files."""
+    from dataclasses import asdict
+
+    from projectos.services import knowledge_service as ks
+
+    docs = ks.scan(get_app().project(project), exclude)
+    if as_json:
+        out_json([asdict(d) for d in docs])
+        return
+    t = Table(title=f"{project}: {len(docs)} documentation files")
+    for c in ("Class", "Path", "Reason"):
+        t.add_column(c)
+    for d in sorted(docs, key=lambda d: (d.classification, d.path)):
+        t.add_row(d.classification, d.path, escape(d.reason))
+    console.print(t)
+
+
+@knowledge_app.command("consolidate")
+def knowledge_consolidate(
+    project: str,
+    apply: bool = typer.Option(
+        False, "--apply", help="Execute the proposal (one batch approval). Default: dry run."
+    ),
+    proposal: str | None = typer.Option(None, "--proposal", help="Proposal id (default latest)."),
+    no_agent: bool = typer.Option(
+        False, "--no-agent", help="Deterministic rules only (no model call)."
+    ),
+    exclude: list[str] = typer.Option([], "--exclude"),
+) -> None:
+    """Dry run: build a proposal. --apply: archive, extract knowledge, remove originals."""
+    from projectos.services import knowledge_service as ks
+
+    a = get_app()
+    proj = a.project(project)
+    if apply:
+        p = ks.apply_proposal(a, proj, proposal)
+        r = p["result"]
+        console.print(
+            f"{p['id']} applied: {len(r['removed'])} archived+removed, {len(r['skipped'])} "
+            f"skipped, {len(r['broken_links'])} broken link(s)."
+        )
+        for k in r["knowledge"]:
+            console.print(f"  knowledge: {escape(k)}")
+        report = ks.archive_root(a, project) / "Consolidation-Reports" / f"{p['id']}-report.md"
+        console.print(
+            f"report: {report}\nreview staged removals with `git status`; restore "
+            f"with `pos knowledge restore {project} {p['id']}`"
+        )
+        return
+    p = ks.create_proposal(a, proj, use_agent=not no_agent, excludes=exclude)
+    console.print(ks.proposal_markdown(p), markup=False)
+    console.print(
+        f"Proposal saved: "
+        f"{ks.archive_root(a, project) / 'Consolidation-Reports' / (p['id'] + '.md')}"
+    )
+
+
+@knowledge_app.command("archive")
+def knowledge_archive(
+    project: str,
+    paths: list[str] = typer.Argument(..., help="Repository-relative paths."),
+    reason: str = typer.Option("manually archived", "--reason"),
+    remove: bool = typer.Option(False, "--remove", help="Remove originals after verification."),
+) -> None:
+    """Archive specific files into the workspace Archive (copy; --remove to also delete)."""
+    from projectos.services import knowledge_service as ks
+
+    a = get_app()
+    for e in ks.archive_paths(a, a.project(project), paths, reason, remove=remove):
+        console.print(
+            f"{e['id']}: {e['original_path']} → {e['archive_path']}"
+            + (" (removed)" if e["removed"] else "")
+        )
+
+
+@knowledge_app.command("restore")
+def knowledge_restore(project: str, ident: str) -> None:
+    """Restore an archived file (ARC-…) or a whole batch (CON-…/MAN-…)."""
+    from projectos.services import knowledge_service as ks
+
+    a = get_app()
+    restored = ks.restore(a, a.project(project), ident)
+    console.print(f"restored {len(restored)} file(s)")
+    for r in restored:
+        console.print(f"  {r}")
+
+
+@knowledge_app.command("list")
+def knowledge_list(project: str) -> None:
+    """List archive manifest entries."""
+    from projectos.services import knowledge_service as ks
+
+    for e in ks.load_manifest(get_app(), project):
+        state = "restored" if e.get("restored_at") else ("removed" if e["removed"] else "copied")
+        console.print(
+            f"{e['id']} [{e['batch']}] {e['original_path']} ({e['classification']}, {state})"
+        )
+
+
 # =============================================================== providers
 providers_app = typer.Typer(help="Agent provider adapters.", no_args_is_help=True)
 app.add_typer(providers_app, name="providers")
