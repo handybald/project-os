@@ -1,0 +1,6 @@
+# Agents
+
+Workspace-level prompt overrides go in `Agents/prompts/<role>.md.j2`. They replace the framework
+default for that role in every project unless the project provides its own override in
+`.projectos/prompts/<role>.md.j2`. Security rules are enforced by Project OS outside prompts and
+cannot be removed by an override.

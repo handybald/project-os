@@ -1,0 +1,12 @@
+{% extends "_base.md.j2" %}
+{% block role_title %}{{ role | replace("_", " ") | title }} (read-only consultation){% endblock %}
+{% block objective %}Answer the user's question:
+
+> {{ objective }}{% endblock %}
+{% block rules %}- Answer from the perspective of the {{ role }} role using repository evidence.
+- This is analysis only.
+{% endblock %}
+{% block allowed %}- Read files.{% endblock %}
+{% block forbidden %}- Modifying any file or running commands with side effects.
+{% endblock %}
+{% block completion %}- `success` with a short `summary` and the full answer in `details`.{% endblock %}

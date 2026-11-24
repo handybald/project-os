@@ -1,0 +1,54 @@
+"""Run lifecycle states and persisted checkpoint."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+class RunStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    PAUSING = "pausing"
+    PAUSED = "paused"
+    AWAITING_DECISION = "awaiting_decision"
+    AWAITING_APPROVAL = "awaiting_approval"
+    CANCELLING = "cancelling"
+    CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
+    FAILED = "failed"
+    BLOCKED = "blocked"
+    COMPLETED = "completed"
+
+
+TERMINAL_RUN_STATUSES = {
+    RunStatus.CANCELLED,
+    RunStatus.FAILED,
+    RunStatus.BLOCKED,
+    RunStatus.COMPLETED,
+}
+RESUMABLE_RUN_STATUSES = {RunStatus.PAUSED, RunStatus.INTERRUPTED, RunStatus.QUEUED}
+
+
+class Checkpoint(BaseModel):
+    """Everything needed to continue a run deterministically."""
+
+    state: str
+    gate_return_state: str | None = None
+    pending_decision_id: str | None = None
+    agent_calls: int = 0
+    state_visits: dict[str, int] = Field(default_factory=dict)
+    repair_iterations: int = 0
+    review_iterations: int = 0
+    failure_fingerprints: dict[str, int] = Field(default_factory=dict)
+    last_results: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    decisions: list[dict[str, Any]] = Field(default_factory=list)
+    elapsed_seconds: float = 0.0
+    worktree: str | None = None
+    branch: str | None = None
+    base_commit: str | None = None
+    verification: list[dict[str, Any]] = Field(default_factory=list)
+    unverified: bool = False
+    in_flight: str | None = None  # state being executed when the checkpoint was written

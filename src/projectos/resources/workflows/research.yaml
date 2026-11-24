@@ -1,0 +1,29 @@
+schema_version: 1
+name: research
+version: 1
+description: Read-only investigation of a question; the report is recorded and accepted by a human.
+initial_state: analysis
+creates_task: true
+requires_worktree: false
+states:
+  analysis:
+    type: agent
+    role: architect
+    access: read
+    task_status: in_progress
+    transitions: {success: report, review_approved: report, review_rejected: report, decision_required: decision_gate, failure: blocked, blocked: blocked}
+  decision_gate:
+    type: human_gate
+    gate: decision
+    transitions: {resolved: $return, rejected: blocked}
+  report:
+    type: action
+    action: write_report
+    transitions: {success: awaiting_approval, failure: blocked}
+  awaiting_approval:
+    type: human_gate
+    gate: approval
+    transitions: {approved: completed, rejected: blocked}
+  completed: {type: terminal, result: completed}
+  blocked: {type: terminal, result: blocked}
+limits: {max_agent_calls: 4}

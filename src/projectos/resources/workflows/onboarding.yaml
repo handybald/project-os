@@ -1,0 +1,21 @@
+schema_version: 1
+name: onboarding
+version: 1
+description: Read-only repository onboarding; drafts a knowledge report from repository evidence.
+initial_state: analysis
+creates_task: false
+requires_worktree: false
+states:
+  analysis:
+    type: agent
+    role: architect
+    prompt: onboarding
+    access: read
+    transitions: {success: report, failure: blocked, blocked: blocked}
+  report:
+    type: action
+    action: write_report
+    transitions: {success: completed, failure: blocked}
+  completed: {type: terminal, result: completed}
+  blocked: {type: terminal, result: blocked}
+limits: {max_agent_calls: 2}

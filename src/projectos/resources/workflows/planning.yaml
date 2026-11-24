@@ -1,0 +1,27 @@
+schema_version: 1
+name: planning
+version: 1
+description: Read-only planning. Refines the task and produces an implementation plan; the task returns to ready.
+initial_state: planning
+creates_task: true
+completes_task: false
+requires_worktree: false
+states:
+  planning:
+    type: agent
+    role: manager
+    access: read
+    task_status: in_progress
+    transitions: {success: architecture, decision_required: decision_gate, failure: blocked, blocked: blocked}
+  architecture:
+    type: agent
+    role: architect
+    access: read
+    transitions: {success: completed, decision_required: decision_gate, failure: blocked, blocked: blocked}
+  decision_gate:
+    type: human_gate
+    gate: decision
+    transitions: {resolved: $return, rejected: blocked}
+  completed: {type: terminal, result: completed}
+  blocked: {type: terminal, result: blocked}
+limits: {max_agent_calls: 6}

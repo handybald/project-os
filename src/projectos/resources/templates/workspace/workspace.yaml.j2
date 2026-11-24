@@ -1,0 +1,54 @@
+schema_version: 1
+
+workspace:
+  name: {{ name | tojson }}
+  default_autonomy_level: 2
+
+daemon:
+  max_concurrent_runs: 3
+  max_runs_per_project: 1
+  recover_interrupted_runs: true
+
+# Role -> provider. Providers: mock (deterministic, for testing), codex, claude, antigravity.
+# Not every provider needs to be installed; `pos doctor` reports availability.
+agents:
+  manager: {provider: mock}
+  architect: {provider: mock}
+  developer: {provider: mock}
+  qa: {provider: mock}
+  reviewer: {provider: mock}
+  knowledge_curator: {provider: mock}
+  portfolio_manager: {provider: mock}
+
+execution:
+  max_agent_calls: 20
+  max_repair_iterations: 5
+  max_review_iterations: 3
+  max_duration_minutes: 120
+  timeout_seconds: 1800
+  isolate_worktree: true
+  allow_local_commits: false
+  allow_push: false
+  auto_merge: false
+
+obsidian:
+  enabled: true
+  linking_strategy: auto
+
+telegram:
+  enabled: false
+  transport: polling
+  token_source: keychain
+  allowed_user_ids: []
+  private_chats_only: true
+  allow_remote_execution: false
+  allow_remote_approval: false
+  allow_remote_merge: false
+  notifications:
+    decision_required: true
+    approval_required: true
+    run_completed: true
+    run_failed: true
+    authentication_required: true
+    agent_started: false
+    test_failed: false

@@ -1,0 +1,37 @@
+schema_version: 1
+name: documentation
+version: 1
+description: Update project documentation/knowledge, review it, and request approval.
+initial_state: documentation
+creates_task: true
+requires_worktree: true
+states:
+  documentation:
+    type: agent
+    role: knowledge_curator
+    access: write
+    repair_target: true
+    task_status: in_progress
+    transitions: {success: review, decision_required: decision_gate, failure: blocked, blocked: blocked}
+  decision_gate:
+    type: human_gate
+    gate: decision
+    transitions: {resolved: $return, rejected: blocked}
+  review:
+    type: agent
+    role: reviewer
+    access: read
+    review: true
+    task_status: in_review
+    transitions: {review_approved: integration, review_rejected: documentation, failure: blocked}
+  integration:
+    type: action
+    action: prepare_integration
+    transitions: {success: awaiting_approval, failure: blocked}
+  awaiting_approval:
+    type: human_gate
+    gate: approval
+    transitions: {approved: completed, rejected: blocked}
+  completed: {type: terminal, result: completed}
+  blocked: {type: terminal, result: blocked}
+limits: {max_agent_calls: 8}

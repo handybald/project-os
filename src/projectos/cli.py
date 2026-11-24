@@ -1,0 +1,1400 @@
+"""`pos` command-line interface. Thin layer over the application services."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import typer
+from rich.console import Console
+from rich.markup import escape
+from rich.table import Table
+from typer.core import TyperGroup
+
+from projectos import TEMPLATE_VERSION, __version__
+from projectos.adapters import ADAPTERS, get_adapter
+from projectos.config import ROLES, AgentAssignment, ProjectConfig, dump_yaml, parse_model
+from projectos.core.decision_manager import DecisionManager
+from projectos.core.orchestrator import Orchestrator, builtin_workflows, load_workflow
+from projectos.core.policy_engine import POLICY_CATALOG
+from projectos.core.task_manager import TaskManager
+from projectos.exceptions import ConfigError, DaemonError, ProjectOSError, ValidationError
+from projectos.integrations import hooks, obsidian, secrets
+from projectos.models.run import Checkpoint, RunStatus
+from projectos.models.task import TaskStatus
+from projectos.paths import RuntimePaths
+from projectos.services import project_service, run_service, templating
+from projectos.services import reporting_service as rs
+from projectos.services.workspace_service import App, init_workspace
+from projectos.storage.markdown import atomic_write
+
+console = Console()
+err = Console(stderr=True)
+
+
+class _Group(TyperGroup):
+    """Turns expected ProjectOSErrors into a clean message and a typed exit code."""
+
+    def invoke(self, ctx: Any) -> Any:
+        try:
+            return super().invoke(ctx)
+        except ProjectOSError as exc:
+            err.print(f"[red]error:[/red] {escape(str(exc))}")
+            raise typer.Exit(exc.exit_code) from exc
+
+
+app = typer.Typer(
+    cls=_Group,
+    help="Project OS — local-first AI development control plane.",
+    no_args_is_help=True,
+    add_completion=False,
+    pretty_exceptions_enable=False,
+)
+workspace_app = typer.Typer(help="Workspace management.", no_args_is_help=True)
+task_app = typer.Typer(help="Task management.", no_args_is_help=True)
+decision_app = typer.Typer(help="Inspect decisions.", no_args_is_help=True)
+daemon_app = typer.Typer(help="Background daemon.", no_args_is_help=True)
+telegram_app = typer.Typer(help="Telegram remote control.", no_args_is_help=True)
+obsidian_app = typer.Typer(help="Obsidian vault integration.", no_args_is_help=True)
+hooks_app = typer.Typer(
+    help="Optional git hooks (deterministic validation only).", no_args_is_help=True
+)
+for name, sub in (
+    ("workspace", workspace_app),
+    ("task", task_app),
+    ("decision", decision_app),
+    ("daemon", daemon_app),
+    ("telegram", telegram_app),
+    ("obsidian", obsidian_app),
+    ("hooks", hooks_app),
+):
+    app.add_typer(sub, name=name)
+
+STATE: dict[str, Any] = {}
+
+
+@app.callback()
+def _root(
+    workspace: Path | None = typer.Option(
+        None, "--workspace", "-w", envvar="POS_WORKSPACE", help="Workspace directory."
+    ),
+) -> None:
+    STATE["workspace"] = workspace
+
+
+def get_app() -> App:
+    if "app" not in STATE:
+        STATE["app"] = App(RuntimePaths.default(), STATE.get("workspace"))
+    a: App = STATE["app"]
+    return a
+
+
+def out_json(data: Any) -> None:
+    console.print_json(json.dumps(data, default=str))
+
+
+def fail(msg: str, code: int = 1) -> None:
+    err.print(f"[red]error:[/red] {escape(msg)}")
+    raise typer.Exit(code)
+
+
+def _plan_table(plan: templating.Plan, title: str) -> None:
+    t = Table(title=title)
+    t.add_column("Action")
+    t.add_column("Path")
+    t.add_column("Reason")
+    colors = {
+        "create": "green",
+        "update": "cyan",
+        "integrate": "cyan",
+        "conflict": "red",
+        "preserve": "yellow",
+        "skip": "yellow",
+        "unchanged": "dim",
+    }
+    for f in plan.files:
+        c = colors.get(f.action, "white")
+        t.add_row(f"[{c}]{f.action}[/{c}]", f.path, f.reason)
+    console.print(t)
+
+
+# =============================================================== version / doctor
+@app.command()
+def version() -> None:
+    """Show framework and template versions."""
+    console.print(f"projectos {__version__} (template version {TEMPLATE_VERSION})")
+
+
+def _provider_rows() -> list[dict[str, Any]]:
+    rows = []
+    for name in ADAPTERS:
+        info = get_adapter(name).detect()
+        rows.append(
+            {
+                "provider": name,
+                "available": info.available,
+                "version": info.version,
+                "sandbox": info.sandbox,
+                "capabilities": info.capabilities,
+                "notes": info.notes,
+            }
+        )
+    return rows
+
+
+@app.command()
+def doctor(as_json: bool = typer.Option(False, "--json")) -> None:
+    """Check environment, workspace, providers, and integrations."""
+    checks: list[tuple[str, bool, str]] = []
+    checks.append(("python >= 3.12", sys.version_info >= (3, 12), sys.version.split()[0]))
+    checks.append(("git available", shutil.which("git") is not None, shutil.which("git") or ""))
+    checks.append(
+        (
+            "uv available",
+            shutil.which("uv") is not None,
+            shutil.which("uv") or "optional; needed for uvx/uv tool install",
+        )
+    )
+    a = get_app()
+    try:
+        ws = a.workspace
+        checks.append(("workspace", True, str(a.workspace_root)))
+        for pid in a.project_ids():
+            try:
+                p = a.project(pid)
+                problems = {k: v for k, v in TaskManager(p).validate_all().items() if v}
+                checks.append(
+                    (
+                        f"project {pid}",
+                        not problems,
+                        f"{p.root}"
+                        + (f"; invalid tasks: {', '.join(problems)}" if problems else ""),
+                    )
+                )
+            except ProjectOSError as exc:
+                checks.append((f"project {pid}", False, str(exc)))
+        used = {r: a_.provider for r, a_ in ws.agents.items()}
+    except ProjectOSError as exc:
+        checks.append(("workspace", False, str(exc)))
+        used = {}
+    providers = _provider_rows()
+    for role, prov in used.items():
+        ok = next(p for p in providers if p["provider"] == prov)["available"]
+        checks.append((f"role {role} → {prov}", ok, "" if ok else "provider not installed"))
+    checks.append(("daemon", True, "running" if run_service.daemon_running(a) else "not running"))
+    if as_json:
+        out_json(
+            {
+                "checks": [{"name": n, "ok": o, "detail": d} for n, o, d in checks],
+                "providers": providers,
+            }
+        )
+        return
+    t = Table(title="pos doctor")
+    for c in ("Check", "OK", "Detail"):
+        t.add_column(c)
+    for n, o, d in checks:
+        t.add_row(n, "[green]yes[/green]" if o else "[red]no[/red]", escape(d))
+    console.print(t)
+    pt = Table(title="Providers")
+    for c in ("Provider", "Installed", "Version", "Sandbox / enforcement"):
+        pt.add_column(c)
+    for prow in providers:
+        pt.add_row(
+            str(prow["provider"]),
+            "yes" if prow["available"] else "no",
+            str(prow["version"] or "—"),
+            str(prow["sandbox"] if prow["available"] else "; ".join(prow["notes"])),
+        )
+    console.print(pt)
+    if not all(o for _n, o, _d in checks):
+        raise typer.Exit(1)
+
+
+# =============================================================== workspace
+@workspace_app.command("init")
+def workspace_init(
+    path: Path = typer.Argument(..., help="Workspace directory to create/use."),
+    name: str | None = typer.Option(None),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    no_default: bool = typer.Option(
+        False, "--no-default", help="Do not record as this machine's default workspace."
+    ),
+) -> None:
+    """Create (or safely complete) a workspace. Existing files are preserved."""
+    paths = RuntimePaths.default()
+    plan = init_workspace(paths, path, name=name, dry_run=dry_run, set_default=not no_default)
+    _plan_table(plan, f"Workspace {'plan (dry run)' if dry_run else 'initialized'}: {path}")
+    if not dry_run and not no_default:
+        console.print(f"Default workspace for this machine: {path.resolve()}")
+
+
+@workspace_app.command("status")
+def workspace_status(as_json: bool = typer.Option(False, "--json")) -> None:
+    """Workspace summary."""
+    a = get_app()
+    snaps = [rs.snapshot(a, pid) for pid in a.project_ids()]
+    data = {
+        "workspace": str(a.workspace_root),
+        "name": a.workspace.workspace.name,
+        "projects": [
+            {
+                "id": s.project_id,
+                "tasks": dict(s.counts()),
+                "pending_decisions": len(s.decisions),
+                "health": s.health(),
+            }
+            for s in snaps
+        ],
+        "daemon": run_service.daemon_running(a),
+    }
+    if as_json:
+        out_json(data)
+        return
+    console.print(f"[bold]{data['name']}[/bold] — {data['workspace']}")
+    console.print(f"daemon: {'running' if data['daemon'] else 'not running'}")
+    _status_table(snaps)
+
+
+@workspace_app.command("configure")
+def workspace_configure(
+    provider: list[str] = typer.Option(
+        [], "--provider", help="role=provider, e.g. developer=codex (repeatable)"
+    ),
+    autonomy: int | None = typer.Option(None, min=0, max=3),
+    max_concurrent_runs: int | None = typer.Option(None, min=1),
+) -> None:
+    """Update workspace.yaml settings (validated before writing)."""
+    a = get_app()
+    cfg = a.workspace.model_copy(deep=True)
+    for spec in provider:
+        role, _, prov = spec.partition("=")
+        if role not in ROLES or prov not in ADAPTERS:
+            fail(
+                f"invalid --provider {spec!r}; roles: {', '.join(ROLES)}; providers: "
+                f"{', '.join(ADAPTERS)}"
+            )
+        cfg.agents[role] = AgentAssignment(provider=prov)  # type: ignore[index,arg-type]
+    if autonomy is not None:
+        cfg.workspace.default_autonomy_level = autonomy
+    if max_concurrent_runs is not None:
+        cfg.daemon.max_concurrent_runs = max_concurrent_runs
+    atomic_write(a.workspace_root / "workspace.yaml", dump_yaml(cfg))
+    console.print("workspace.yaml updated")
+
+
+@workspace_app.command("doctor")
+def workspace_doctor() -> None:
+    """Alias of `pos doctor`."""
+    doctor(as_json=False)
+
+
+# =============================================================== projects
+@app.command("init")
+def init_cmd(
+    path: Path = typer.Argument(Path("."), help="Repository root."),
+    project_id: str | None = typer.Option(None, "--id"),
+    name: str | None = typer.Option(None),
+    prefix: str | None = typer.Option(None, "--prefix", help="Task prefix, e.g. FIN."),
+    management_dir: str | None = typer.Option(None, "--management-dir"),
+    integrate_agents: bool = typer.Option(
+        False,
+        "--integrate-agents",
+        help="Append a marked managed section to an existing AGENTS.md.",
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    register: bool = typer.Option(True, "--register/--no-register"),
+) -> None:
+    """Add the Project OS management layer to a repository (idempotent, non-destructive)."""
+    plan = project_service.init_project(
+        path,
+        project_id=project_id,
+        name=name,
+        prefix=prefix,
+        management_dir=management_dir,
+        integrate_agents=integrate_agents,
+        dry_run=dry_run,
+    )
+    _plan_table(plan, f"Project {'plan (dry run)' if dry_run else 'initialized'}: {path.resolve()}")
+    if plan.conflicts():
+        err.print(
+            "[yellow]Some generated files were modified locally and were not overwritten.[/yellow]"
+        )
+    if dry_run or not register:
+        return
+    try:
+        _register(path)
+    except ConfigError as exc:
+        err.print(f"[yellow]not registered:[/yellow] {exc}")
+
+
+def _register(path: Path) -> None:
+    a = get_app()
+    root = path.expanduser().resolve()
+    cfg = parse_model(ProjectConfig, root / ".projectos" / "config.yaml")
+    from projectos.services.workspace_service import ProjectHandle
+
+    a.register(ProjectHandle(cfg.project.id, root, cfg))
+    console.print(f"Registered [bold]{cfg.project.id}[/bold] ({cfg.project.task_prefix}) → {root}")
+
+
+@app.command()
+def register(
+    path: Path = typer.Argument(...),
+    init: bool = typer.Option(False, "--init", help="Initialize first if needed."),
+) -> None:
+    """Register an initialized repository in the workspace."""
+    if not (path / ".projectos" / "config.yaml").exists():
+        if not init:
+            fail(f"{path} is not initialized; run `pos init {path}` or pass --init")
+        project_service.init_project(path)
+    _register(path)
+
+
+@app.command()
+def unregister(project: str) -> None:
+    """Remove a project from the registry (repository files are untouched)."""
+    get_app().unregister(project)
+    console.print(f"Unregistered {project}. Repository files were not modified.")
+
+
+@app.command()
+def projects(as_json: bool = typer.Option(False, "--json")) -> None:
+    """List registered projects."""
+    a = get_app()
+    rows = []
+    for p in a.registry().projects:
+        path = a.machine.project_paths.get(p.id)
+        rows.append(
+            {
+                "id": p.id,
+                "name": p.name,
+                "prefix": p.task_prefix,
+                "path": path,
+                "available": bool(path and Path(path).exists()),
+            }
+        )
+    if as_json:
+        out_json(rows)
+        return
+    t = Table(title="Projects")
+    for c in ("ID", "Name", "Prefix", "Path"):
+        t.add_column(c)
+    for r in rows:
+        t.add_row(
+            str(r["id"]),
+            str(r["name"]),
+            str(r["prefix"]),
+            str(r["path"] or "[red]not on this machine[/red]"),
+        )
+    console.print(t)
+
+
+def _status_table(snaps: list[rs.ProjectSnapshot]) -> None:
+    t = Table()
+    for c in ("Project", "Tasks", "Pending decisions", "Active runs", "Health"):
+        t.add_column(c)
+    for s in snaps:
+        counts = s.counts()
+        active = sum(1 for r in s.runs if r["status"] in rs.ACTIVE_RUNS)
+        t.add_row(
+            s.project_id,
+            ", ".join(f"{k}:{v}" for k, v in sorted(counts.items())) or "—",
+            str(len(s.decisions)),
+            str(active),
+            "; ".join(s.health()),
+        )
+    console.print(t)
+
+
+@app.command()
+def status(
+    project: str | None = typer.Argument(None), as_json: bool = typer.Option(False, "--json")
+) -> None:
+    """Status of all projects, or a detailed report for one."""
+    a = get_app()
+    if project:
+        s = rs.snapshot(a, project)
+        if as_json:
+            out_json(
+                {
+                    "project": project,
+                    "tasks": dict(s.counts()),
+                    "health": s.health(),
+                    "pending_decisions": [d.id for d in s.decisions],
+                    "runs": [
+                        {k: r[k] for k in ("id", "workflow", "status", "task_id")}
+                        for r in s.runs[:10]
+                    ],
+                }
+            )
+            return
+        console.print(rs.project_report(s), markup=False)
+        return
+    snaps = [rs.snapshot(a, pid) for pid in a.project_ids()]
+    if as_json:
+        out_json(
+            [{"id": s.project_id, "tasks": dict(s.counts()), "health": s.health()} for s in snaps]
+        )
+        return
+    _status_table(snaps)
+
+
+@app.command()
+def report(
+    project: str | None = typer.Argument(None),
+    write: bool = typer.Option(False, "--write", help="Also write to management/Reports."),
+) -> None:
+    """Evidence-based project report (Markdown)."""
+    a = get_app()
+    for pid in [project] if project else a.project_ids():
+        s = rs.snapshot(a, pid)
+        text = rs.project_report(s)
+        console.print(text, markup=False)
+        if write and s.project:
+            p = s.project.mgmt / "Reports" / "Status-Report.md"
+            atomic_write(p, text)
+            console.print(f"written: {p}")
+
+
+@app.command()
+def onboard(
+    project: str,
+    agent: bool = typer.Option(
+        False, "--agent", help="Also run the read-only onboarding agent workflow."
+    ),
+) -> None:
+    """Read-only repository discovery; writes Reports/Onboarding-Report.md."""
+    a = get_app()
+    proj = a.project(project)
+    d = project_service.discover(proj.root, proj.config.project.management_dir)
+    path = project_service.write_onboarding_report(proj, d)
+    console.print(f"Onboarding report: {path}")
+    if d.candidate_commands:
+        console.print("Candidate verification commands (untrusted until you add them):")
+        for kind, argv, why in d.candidate_commands:
+            console.print(f"  {kind}: {json.dumps(argv)}  ({why})", markup=False)
+    if agent:
+        orch = Orchestrator(a)
+        rid = orch.create_run(project, "onboarding", objective="Repository onboarding")
+        mode, st = run_service.dispatch(a, rid, detach=False, orch=orch)
+        console.print(f"{rid}: {mode} {st.value if st else ''}")
+
+
+@app.command()
+def configure(
+    project: str,
+    test_cmd: list[str] = typer.Option(
+        [], "--test-cmd", help='JSON argv, e.g. \'["pytest","-q"]\''
+    ),
+    lint_cmd: list[str] = typer.Option([], "--lint-cmd"),
+    typecheck_cmd: list[str] = typer.Option([], "--typecheck-cmd"),
+    provider: list[str] = typer.Option([], "--provider", help="role=provider"),
+    autonomy: int | None = typer.Option(None, min=0, max=3),
+    allow_local_commits: bool | None = typer.Option(
+        None, "--allow-local-commits/--no-local-commits"
+    ),
+) -> None:
+    """Update a project's .projectos/config.yaml (validated; commands are argv arrays)."""
+    a = get_app()
+    proj = a.project(project)
+    cfg = proj.config.model_copy(deep=True)
+
+    def parse(items: list[str]) -> list[list[str]]:
+        out = []
+        for i in items:
+            try:
+                argv = json.loads(i)
+            except json.JSONDecodeError:
+                fail(f"{i!r} is not a JSON argv array")
+            if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
+                fail(f"{i!r} must be a non-empty JSON array of strings")
+            out.append(argv)
+        return out
+
+    if test_cmd:
+        cfg.verification.test_commands = parse(test_cmd)
+    if lint_cmd:
+        cfg.verification.lint_commands = parse(lint_cmd)
+    if typecheck_cmd:
+        cfg.verification.typecheck_commands = parse(typecheck_cmd)
+    for spec in provider:
+        role, _, prov = spec.partition("=")
+        if role not in ROLES or prov not in ADAPTERS:
+            fail(f"invalid --provider {spec!r}")
+        cfg.agents[role] = AgentAssignment(provider=prov)  # type: ignore[index,arg-type]
+    if autonomy is not None:
+        cfg.execution.autonomy_level = autonomy
+    if allow_local_commits is not None:
+        cfg.execution.allow_local_commits = allow_local_commits
+    ProjectConfig.model_validate(cfg.model_dump())
+    atomic_write(proj.root / ".projectos" / "config.yaml", dump_yaml(cfg))
+    console.print(f"{project}: configuration updated")
+
+
+# =============================================================== tasks
+@app.command("tasks")
+def tasks_cmd(
+    project: str | None = typer.Argument(None),
+    status_filter: str | None = typer.Option(None, "--status"),
+    all_: bool = typer.Option(False, "--all", help="Include done/cancelled."),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """List tasks for one or all projects."""
+    a = get_app()
+    rows = []
+    for pid in [project] if project else a.project_ids():
+        for t in TaskManager(a.project(pid)).all():
+            if status_filter and t.meta.status.value != status_filter:
+                continue
+            if (
+                not all_
+                and not status_filter
+                and t.meta.status in (TaskStatus.DONE, TaskStatus.CANCELLED)
+            ):
+                continue
+            rows.append(
+                {
+                    "id": t.id,
+                    "project": pid,
+                    "title": t.meta.title,
+                    "status": t.meta.status.value,
+                    "priority": t.meta.priority,
+                    "type": t.meta.type,
+                }
+            )
+    if as_json:
+        out_json(rows)
+        return
+    tb = Table(title="Tasks")
+    for c in ("ID", "Project", "Status", "Priority", "Title"):
+        tb.add_column(c)
+    for r in rows:
+        tb.add_row(r["id"], r["project"], r["status"], r["priority"], escape(r["title"]))
+    console.print(tb)
+
+
+@task_app.command("show")
+def task_show(task_id: str, as_json: bool = typer.Option(False, "--json")) -> None:
+    """Show a task."""
+    a = get_app()
+    proj = a.project_for_task(task_id)
+    tm = TaskManager(proj)
+    t = tm.load(task_id)
+    if as_json:
+        out_json({"meta": t.meta.model_dump(mode="json"), "sections": t.sections})
+        return
+    console.print(tm.task_path(task_id).read_text(encoding="utf-8"), markup=False)
+
+
+@task_app.command("create")
+def task_create(
+    project: str,
+    title: str = typer.Option(..., "--title", "-t"),
+    objective: str = typer.Option("", "--objective"),
+    criterion: list[str] = typer.Option(
+        [], "--criterion", "-c", help="Acceptance criterion (repeatable)."
+    ),
+    task_type: str = typer.Option("feature", "--type"),
+    priority: str = typer.Option("medium"),
+    risk: str = typer.Option("medium"),
+    depends: list[str] = typer.Option([], "--depends"),
+    ready: bool = typer.Option(False, "--ready", help="Create in 'ready' state (needs criteria)."),
+    milestone: str | None = typer.Option(None),
+) -> None:
+    """Create a task file with validated frontmatter."""
+    a = get_app()
+    t = TaskManager(a.project(project)).create(
+        title=title,
+        objective=objective,
+        task_type=task_type,
+        priority=priority,
+        risk=risk,
+        status="ready" if ready else "backlog",
+        acceptance_criteria=criterion,
+        dependencies=depends,
+        milestone=milestone,
+    )
+    console.print(f"Created {t.id}: {t.meta.title} [{t.meta.status.value}]")
+
+
+@task_app.command("validate")
+def task_validate(
+    task_id: str | None = typer.Argument(None),
+    project: str | None = typer.Option(None, "--project"),
+) -> None:
+    """Validate one task, a project's tasks, or all tasks."""
+    a = get_app()
+    results: dict[str, list[str]] = {}
+    if task_id:
+        tm = TaskManager(a.project_for_task(task_id))
+        results[task_id] = tm.validate(tm.load(task_id))
+    else:
+        for pid in [project] if project else a.project_ids():
+            results.update(TaskManager(a.project(pid)).validate_all())
+    bad = {k: v for k, v in results.items() if v}
+    for k, v in results.items():
+        console.print(f"[{'red' if v else 'green'}]{k}[/] " + ("; ".join(v) if v else "ok"))
+    if bad:
+        raise typer.Exit(4)
+
+
+@task_app.command("status")
+def task_set_status(task_id: str, new_status: str) -> None:
+    """Change a task's status (transition rules enforced)."""
+    a = get_app()
+    t = TaskManager(a.project_for_task(task_id)).transition(task_id, TaskStatus(new_status))
+    console.print(f"{t.id} → {t.meta.status.value}")
+
+
+# =============================================================== runs
+def _start(project: str, workflow: str, objective: str, task: str | None, detach: bool) -> None:
+    a = get_app()
+    orch = Orchestrator(a)
+    rid = orch.create_run(project, workflow, objective=objective, task_id=task, origin="cli")
+    run = a.store.get_run(rid)
+    console.print(
+        f"Run [bold]{rid}[/bold] ({workflow}) for {project}"
+        + (f", task {run['task_id']}" if run.get("task_id") else "")
+    )
+    mode, _final = run_service.dispatch(a, rid, detach=detach, orch=orch)
+    if mode == "daemon":
+        console.print("Submitted to the daemon. Follow with `pos run status " + rid + "`.")
+    elif mode == "queued":
+        console.print("Queued. Start the daemon (`pos daemon start`) or `pos resume` later.")
+    else:
+        _print_outcome(a, rid)
+
+
+def _print_outcome(a: App, rid: str) -> None:
+    run = a.store.get_run(rid)
+    color = {
+        "completed": "green",
+        "awaiting_decision": "yellow",
+        "awaiting_approval": "yellow",
+        "paused": "yellow",
+    }.get(run["status"], "red")
+    console.print(
+        f"{rid}: [{color}]{run['status']}[/{color}]"
+        + (f" — {escape(run['error'])}" if run.get("error") else "")
+    )
+    for d in DecisionManager(a.store).pending():
+        if d.run_id == rid:
+            console.print(f"  ↳ {d.id} ({d.kind}): {escape(d.question)}")
+            for o in d.options:
+                console.print(f"      {o.id}: {escape(o.label)}")
+            console.print(f"    resolve: pos decide {d.id} --option <id>")
+
+
+@app.command("run")
+def run_cmd(
+    project: str = typer.Argument(..., help="Project id (or 'status' RUN-ID)."),
+    objective: str | None = typer.Argument(None),
+    task: str | None = typer.Option(None, "--task"),
+    workflow: str = typer.Option("feature-development", "--workflow"),
+    detach: bool = typer.Option(
+        False, "--detach", help="Queue only; do not execute in the foreground."
+    ),
+) -> None:
+    """Start a workflow run: `pos run <project> "<objective>"` or `pos run <project> --task ID`.
+
+    `pos run status <RUN-ID>` shows a run."""
+    if project == "status":
+        if not objective:
+            fail("usage: pos run status RUN-ID")
+        return run_status(objective)  # type: ignore[arg-type]
+    if not objective and not task:
+        fail("provide an objective or --task")
+    _start(project, workflow, objective or "", task, detach)
+
+
+@app.command()
+def plan(project: str, objective: str, detach: bool = typer.Option(False, "--detach")) -> None:
+    """Planning-only workflow (manager + architect, read-only); the task stays ready."""
+    _start(project, "planning", objective, None, detach)
+
+
+@app.command()
+def review(
+    project: str,
+    task: str | None = typer.Argument(None),
+    detach: bool = typer.Option(False, "--detach"),
+) -> None:
+    """Independent read-only code review (optionally focused on a task)."""
+    obj = f"Independent review of {task}" if task else "Independent review of the repository"
+    _start(project, "code-review", obj, None, detach)
+
+
+@app.command()
+def ask(
+    project: str, role: str, question: str, as_json: bool = typer.Option(False, "--json")
+) -> None:
+    """Read-only consultation with a role (never modifies files)."""
+    if role not in ROLES:
+        fail(f"unknown role {role!r}; roles: {', '.join(ROLES)}")
+    a = get_app()
+    result = asyncio.run(Orchestrator(a).ask(project, role, question))
+    if as_json:
+        out_json(result.model_dump(mode="json"))
+        return
+    console.print(f"[bold]{role}[/bold] → {result.status.value}: {escape(result.summary)}")
+    if result.details:
+        console.print(result.details, markup=False)
+    if result.status.value not in ("success",):
+        raise typer.Exit(1)
+
+
+@app.command()
+def runs(
+    project: str | None = typer.Option(None, "--project"),
+    limit: int = typer.Option(20),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """List recent runs."""
+    rows = get_app().store.list_runs(project=project, limit=limit)
+    if as_json:
+        out_json(
+            [
+                {
+                    k: r[k]
+                    for k in (
+                        "id",
+                        "project",
+                        "workflow",
+                        "task_id",
+                        "status",
+                        "updated_at",
+                        "error",
+                    )
+                }
+                for r in rows
+            ]
+        )
+        return
+    t = Table(title="Runs")
+    for c in ("Run", "Project", "Workflow", "Task", "Status", "Updated", "Note"):
+        t.add_column(c)
+    for r in rows:
+        t.add_row(
+            r["id"],
+            r["project"],
+            r["workflow"],
+            r.get("task_id") or "—",
+            r["status"],
+            r["updated_at"],
+            escape((r.get("error") or "")[:60]),
+        )
+    console.print(t)
+
+
+def run_status(run_id: str, as_json: bool = False) -> None:
+    a = get_app()
+    run = a.store.get_run(run_id)
+    cp = Checkpoint.model_validate_json(run["checkpoint"])
+    if as_json:
+        out_json(
+            {
+                **{k: v for k, v in run.items() if k != "checkpoint"},
+                "checkpoint": cp.model_dump(mode="json"),
+            }
+        )
+        return
+    console.print(
+        f"[bold]{run_id}[/bold] {run['project']} · {run['workflow']} · task "
+        f"{run.get('task_id') or '—'}"
+    )
+    console.print(
+        f"status: {run['status']} · state: {cp.state} · agent calls: "
+        f"{cp.agent_calls} · repairs: {cp.repair_iterations} · review rejections: "
+        f"{cp.review_iterations}"
+    )
+    if cp.branch:
+        console.print(f"branch: {cp.branch} · worktree: {cp.worktree}")
+    if run.get("error"):
+        console.print(f"note: {escape(run['error'])}")
+    _print_outcome(a, run_id)
+
+
+@app.command()
+def logs(
+    run_id: str, full: bool = typer.Option(False, "--full", help="Print agent stdout logs too.")
+) -> None:
+    """Transitions, invocations, and (optionally) provider output of a run."""
+    a = get_app()
+    for t in a.store.transitions(run_id):
+        console.print(f"{t['at']}  {t['from_state']} --{t['outcome']}--> {t['to_state']}")
+    for inv in a.store.invocations(run_id):
+        cost = "unknown" if inv["cost_usd"] is None else f"${inv['cost_usd']:.4f}"
+        console.print(
+            f"[dim]invocation {inv['id']}: {inv['state']} {inv['role']} via "
+            f"{inv['provider']} → {inv['status']} (cost {cost})[/dim]"
+        )
+        if full and inv.get("stdout_path") and Path(inv["stdout_path"]).exists():
+            console.print(
+                Path(inv["stdout_path"]).read_text(encoding="utf-8")[-5000:], markup=False
+            )
+    console.print(f"run directory: {a.paths.runs_dir / run_id}")
+
+
+@app.command()
+def pause(run_id: str) -> None:
+    """Pause a run at the next safe checkpoint."""
+    console.print(f"{run_id}: {run_service.pause(get_app(), run_id)}")
+
+
+@app.command()
+def cancel(run_id: str) -> None:
+    """Cancel a run (terminates its subprocesses)."""
+    console.print(f"{run_id}: {run_service.cancel(get_app(), run_id)}")
+
+
+@app.command()
+def resume(run_id: str, detach: bool = typer.Option(False, "--detach")) -> None:
+    """Resume a paused/interrupted run (or execute a queued one)."""
+    a = get_app()
+    orch = Orchestrator(a)
+    if a.store.get_run(run_id)["status"] != RunStatus.QUEUED.value:
+        orch.request_resume(run_id)
+    mode, _ = run_service.dispatch(a, run_id, detach=detach, orch=orch)
+    if mode == "foreground":
+        _print_outcome(a, run_id)
+    else:
+        console.print(f"{run_id}: {mode}")
+
+
+# =============================================================== decisions
+@app.command()
+def decisions(
+    project: str | None = typer.Option(None, "--project"),
+    all_: bool = typer.Option(False, "--all"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """List pending decisions and approvals."""
+    a = get_app()
+    dm = DecisionManager(a.store)
+    items = a.store.list_decisions(status=None, project=project) if all_ else dm.pending(project)
+    if as_json:
+        out_json([d.model_dump(mode="json") for d in items])
+        return
+    t = Table(title="Decisions")
+    for c in ("ID", "Kind", "Project", "Run", "Status", "Question", "Options"):
+        t.add_column(c)
+    for d in items:
+        t.add_row(
+            d.id,
+            d.kind,
+            d.project,
+            d.run_id or "—",
+            d.status.value,
+            escape(d.question),
+            ", ".join(o.id for o in d.options),
+        )
+    console.print(t)
+
+
+@decision_app.command("show")
+def decision_show(decision_id: str, as_json: bool = typer.Option(False, "--json")) -> None:
+    """Show a decision request."""
+    d = DecisionManager(get_app().store).get(decision_id)
+    if as_json:
+        out_json(d.model_dump(mode="json"))
+        return
+    console.print(
+        f"[bold]{d.id}[/bold] ({d.kind}, {d.status.value}) — {d.project} "
+        f"{d.task_id or ''} {d.run_id or ''}"
+    )
+    console.print(escape(d.question))
+    if d.context:
+        console.print(d.context, markup=False)
+    for o in d.options:
+        console.print(
+            f"  [bold]{o.id}[/bold]: {escape(o.label)}"
+            + (f" — {escape(o.consequences)}" if o.consequences else "")
+            + (f" (trade-offs: {escape(o.tradeoffs)})" if o.tradeoffs else "")
+        )
+    if d.recommendation:
+        console.print(f"recommendation: {escape(d.recommendation)}")
+    if d.resolved_option:
+        console.print(f"resolved: {d.resolved_option} by {d.resolved_by} at {d.resolved_at}")
+
+
+@app.command()
+def decide(
+    decision_id: str,
+    option: str = typer.Option(..., "--option", "-o"),
+    note: str | None = typer.Option(None, "--note"),
+    no_continue: bool = typer.Option(
+        False, "--no-continue", help="Record only; do not continue the run here."
+    ),
+) -> None:
+    """Resolve a decision or approval; the run continues from the recorded state."""
+    a = get_app()
+    orch = Orchestrator(a)
+    d = orch.resolve_decision(
+        decision_id, option, actor=f"local:{os.environ.get('USER', '?')}", channel="cli", note=note
+    )
+    console.print(f"{d.id} resolved: {option}")
+    if d.run_id and not no_continue:
+        run = a.store.get_run(d.run_id)
+        if run["status"] == RunStatus.QUEUED.value:
+            mode, _ = run_service.dispatch(a, d.run_id, detach=False, orch=orch)
+            if mode == "foreground":
+                _print_outcome(a, d.run_id)
+            else:
+                console.print(f"{d.run_id}: {mode}")
+
+
+@app.command()
+def approve(decision_id: str, note: str | None = typer.Option(None, "--note")) -> None:
+    """Approve an approval request (same as `pos decide ID --option approve`)."""
+    decide(decision_id, option="approve", note=note, no_continue=False)
+
+
+# =============================================================== obsidian / sync
+@app.command()
+def sync() -> None:
+    """Regenerate task indexes, dashboards, and vault project links."""
+    for line in obsidian.sync(get_app()):
+        console.print(f"• {line}")
+
+
+@app.command()
+def dashboard() -> None:
+    """Regenerate and print the portfolio dashboard."""
+    a = get_app()
+    obsidian.sync(a)
+    console.print(
+        (a.workspace_root / "Portfolio" / "Dashboard.md").read_text(encoding="utf-8"), markup=False
+    )
+
+
+@obsidian_app.command("doctor")
+def obsidian_doctor() -> None:
+    """Check vault structure and project links."""
+    bad = False
+    for name, ok, detail in obsidian.doctor(get_app()):
+        bad |= not ok
+        console.print(
+            f"[{'green' if ok else 'red'}]{'ok ' if ok else 'BAD'}[/] {name} "
+            f"[dim]{escape(detail)}[/dim]"
+        )
+    if bad:
+        raise typer.Exit(1)
+
+
+# =============================================================== maintenance
+@app.command()
+def migrate(
+    project: str | None = typer.Argument(None), dry_run: bool = typer.Option(False, "--dry-run")
+) -> None:
+    """Bring managed template files up to the current template version (safe updates only)."""
+    a = get_app()
+    for pid in [project] if project else a.project_ids():
+        proj = a.project(pid)
+        manifest, plan_ = project_service.migration_plan(proj.root)
+        console.print(
+            f"{pid}: template v{manifest.get('template_version', '?')} → v{TEMPLATE_VERSION}"
+        )
+        _plan_table(plan_, f"{pid} migration {'(dry run)' if dry_run else ''}")
+        if not dry_run:
+            templating.apply(plan_, kind="project")
+
+
+@hooks_app.command("install")
+def hooks_install(project: str | None = typer.Argument(None)) -> None:
+    """Install the validation pre-commit hook (refuses to overwrite foreign hooks)."""
+    root = get_app().project(project).root if project else Path.cwd()
+    console.print(f"installed {hooks.install(root)}")
+
+
+@hooks_app.command("uninstall")
+def hooks_uninstall(project: str | None = typer.Argument(None)) -> None:
+    """Remove the Project OS pre-commit hook (only if it is ours)."""
+    root = get_app().project(project).root if project else Path.cwd()
+    console.print("removed" if hooks.uninstall(root) else "no Project OS hook installed")
+
+
+@hooks_app.command("run")
+def hooks_run(repo: Path = typer.Option(Path("."), "--repo")) -> None:
+    """Validate config and task files of a repository (used by the hook)."""
+    from projectos.services.workspace_service import ProjectHandle
+
+    root = repo.resolve()
+    cfg_path = root / ".projectos" / "config.yaml"
+    if not cfg_path.exists():
+        return
+    cfg = parse_model(ProjectConfig, cfg_path)
+    problems = {
+        k: v
+        for k, v in TaskManager(ProjectHandle(cfg.project.id, root, cfg)).validate_all().items()
+        if v
+    }
+    for k, v in problems.items():
+        err.print(f"{k}: {'; '.join(v)}")
+    if problems:
+        raise typer.Exit(4)
+
+
+@app.command()
+def policies() -> None:
+    """Show which policies are enforced, delegated, or advisory."""
+    t = Table(title="Policies")
+    for c in ("Policy", "Enforcement", "Detail"):
+        t.add_column(c)
+    for name, kind, detail in POLICY_CATALOG:
+        t.add_row(name, kind, detail)
+    console.print(t)
+
+
+@app.command()
+def workflows() -> None:
+    """List available workflows."""
+    a = get_app()
+    for name in builtin_workflows():
+        wf = load_workflow(name, None, a.workspace_root)
+        console.print(f"[bold]{name}[/bold] v{wf.version} — {wf.description}")
+
+
+# =============================================================== providers
+providers_app = typer.Typer(help="Agent provider adapters.", no_args_is_help=True)
+app.add_typer(providers_app, name="providers")
+
+
+@providers_app.command("list")
+def providers_list(as_json: bool = typer.Option(False, "--json")) -> None:
+    """Show installed providers, versions, capabilities, and sandbox model."""
+    rows = _provider_rows()
+    if as_json:
+        out_json(rows)
+        return
+    for r in rows:
+        caps = ", ".join(k for k, v in r["capabilities"].items() if v) or "—"
+        console.print(
+            f"{r['provider']}: {'installed' if r['available'] else 'missing'} "
+            f"{r['version'] or ''}\n  sandbox: {r['sandbox']}\n  capabilities: {caps}"
+            + (f"\n  notes: {'; '.join(r['notes'])}" if r["notes"] else ""),
+            markup=False,
+        )
+
+
+@providers_app.command("smoke")
+def providers_smoke(
+    provider: str,
+    yes: bool = typer.Option(False, "--yes", help="Confirm a real (possibly billed) call."),
+    timeout: int = typer.Option(300),
+) -> None:
+    """Explicit live smoke test: one read-only invocation in an empty temp directory."""
+    import tempfile
+
+    from projectos.adapters.base import AgentRequest
+    from projectos.integrations import git
+    from projectos.models.result import result_json_schema
+
+    if provider == "mock":
+        fail("the mock provider is covered by the test suite")
+    if not yes:
+        fail("this makes a real call to the provider CLI (it may consume quota); rerun with --yes")
+    adapter = get_adapter(provider)
+    info = adapter.detect()
+    if not info.available:
+        fail(f"{provider} not installed: {'; '.join(info.notes)}")
+    with tempfile.TemporaryDirectory(prefix="pos-smoke-") as tmp:
+        git.git(Path(tmp), "init", "-q")
+        prompt = (
+            "This is a connectivity test from Project OS. Do not read or modify files. "
+            "Reply with one JSON object: status 'success', summary 'pong', schema_version 1, "
+            "and empty values for every other required field."
+        )
+        resp = asyncio.run(
+            adapter.invoke(
+                AgentRequest(
+                    role="architect",
+                    prompt=prompt,
+                    cwd=Path(tmp),
+                    access="read",
+                    run_dir=Path(tmp) / ".run",
+                    timeout=timeout,
+                    schema=result_json_schema(),
+                    invocation_key="smoke",
+                )
+            )
+        )
+    cost = "unknown" if resp.cost_usd is None else f"${resp.cost_usd:.4f}"
+    console.print(
+        f"{provider}: {resp.result.status.value} — {escape(resp.result.summary)} "
+        f"(exit {resp.exit_code}, session {resp.session_id or 'unknown'}, cost {cost})"
+    )
+    if resp.result.status.value != "success":
+        raise typer.Exit(1)
+
+
+# =============================================================== daemon
+@daemon_app.command("start")
+def daemon_start(
+    foreground: bool = typer.Option(False, "--foreground", "-f"),
+    no_telegram: bool = typer.Option(False, "--no-telegram"),
+) -> None:
+    """Start the daemon (background by default; --foreground for debugging/services)."""
+    a = get_app()
+    if run_service.daemon_running(a):
+        fail("daemon already running", 9)
+    if foreground:
+        import logging
+
+        logging.basicConfig(
+            level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+        )
+        from projectos.daemon.service import Daemon
+
+        asyncio.run(Daemon(a, enable_telegram=not no_telegram).run())
+        return
+    a.paths.ensure()
+    log_path = a.paths.logs_dir / "daemon.log"
+    env = dict(os.environ)
+    env["POS_WORKSPACE"] = str(a.workspace_root)
+    with log_path.open("ab") as fh:
+        args = [sys.executable, "-m", "projectos", "daemon", "start", "--foreground"]
+        if no_telegram:
+            args.append("--no-telegram")
+        proc = subprocess.Popen(
+            args, stdout=fh, stderr=fh, stdin=subprocess.DEVNULL, start_new_session=True, env=env
+        )
+    import time
+
+    for _ in range(50):
+        if run_service.daemon_running(a):
+            console.print(f"daemon started (pid {proc.pid}); logs: {log_path}")
+            return
+        if proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    fail(f"daemon failed to start; see {log_path}", 9)
+
+
+@daemon_app.command("status")
+def daemon_status(as_json: bool = typer.Option(False, "--json")) -> None:
+    """Daemon health."""
+    from projectos.daemon import ipc
+
+    try:
+        data = ipc.request(get_app().paths, "status")
+    except DaemonError as exc:
+        if as_json:
+            out_json({"running": False, "error": str(exc)})
+        else:
+            console.print(f"daemon: not running ({exc})")
+        raise typer.Exit(1) from exc
+    if as_json:
+        out_json(data)
+        return
+    for k, v in data.items():
+        if k != "ok":
+            console.print(f"{k}: {v}")
+
+
+@daemon_app.command("stop")
+def daemon_stop() -> None:
+    """Gracefully stop the daemon (active runs pause at a safe checkpoint)."""
+    from projectos.daemon import ipc
+
+    a = get_app()
+    ipc.request(a.paths, "shutdown")
+    import time
+
+    for _ in range(300):
+        if not run_service.daemon_running(a):
+            console.print("daemon stopped")
+            return
+        time.sleep(0.1)
+    fail("daemon did not stop within 30s", 9)
+
+
+@daemon_app.command("logs")
+def daemon_logs(lines: int = typer.Option(50, "--lines", "-n")) -> None:
+    """Show the tail of the daemon log."""
+    p = get_app().paths.logs_dir / "daemon.log"
+    if not p.exists():
+        fail(f"no daemon log at {p}")
+    console.print(
+        "\n".join(p.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]),
+        markup=False,
+    )
+
+
+@daemon_app.command("install-service")
+def daemon_install_service(dry_run: bool = typer.Option(False, "--dry-run")) -> None:
+    """Install a per-user launchd agent (macOS) or systemd user unit (Linux). No root needed."""
+    from projectos.daemon.service import LAUNCHD_LABEL, service_definition
+
+    a = get_app()
+    path, content = service_definition(a)
+    if dry_run:
+        console.print(f"would write {path}:\n", markup=False)
+        console.print(content, markup=False)
+        return
+    if path.exists():
+        fail(f"{path} already exists; run `pos daemon uninstall-service` first")
+    atomic_write(path, content)
+    console.print(f"wrote {path}")
+    if platform.system() == "Darwin":
+        subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(path)], check=False)
+        console.print(f"loaded {LAUNCHD_LABEL} (launchctl bootstrap)")
+    else:
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        subprocess.run(["systemctl", "--user", "enable", "--now", "projectos.service"], check=False)
+        console.print("enabled projectos.service (systemctl --user)")
+
+
+@daemon_app.command("uninstall-service")
+def daemon_uninstall_service() -> None:
+    """Remove the per-user service definition."""
+    from projectos.daemon.service import service_definition
+
+    a = get_app()
+    path, _ = service_definition(a)
+    if not path.exists():
+        console.print("no service installed")
+        return
+    if platform.system() == "Darwin":
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}", str(path)], check=False)
+    else:
+        subprocess.run(
+            ["systemctl", "--user", "disable", "--now", "projectos.service"], check=False
+        )
+    path.unlink()
+    console.print(f"removed {path}")
+
+
+# =============================================================== telegram
+def _update_telegram(mutate: Callable[[Any], None]) -> None:
+    a = get_app()
+    cfg = a.workspace.model_copy(deep=True)
+    mutate(cfg.telegram)
+    atomic_write(a.workspace_root / "workspace.yaml", dump_yaml(cfg))
+    a.reload()
+
+
+@telegram_app.command("configure")
+def telegram_configure(
+    user_id: list[int] = typer.Option([], "--user-id", help="Allowed numeric Telegram user id."),
+    token_source: str | None = typer.Option(
+        None, "--token-source", help="keychain (recommended) or env"
+    ),
+    store_token: bool = typer.Option(
+        False, "--store-token", help="Prompt for the bot token and store it in the OS keychain."
+    ),
+    allow_remote_execution: bool | None = typer.Option(
+        None, "--allow-remote-execution/--deny-remote-execution"
+    ),
+    allow_remote_approval: bool | None = typer.Option(
+        None, "--allow-remote-approval/--deny-remote-approval"
+    ),
+) -> None:
+    """Configure the bot. The token never goes into config files."""
+    if store_token:
+        from projectos.interfaces.telegram.bot import TOKEN_ACCOUNT
+
+        console.print("Enter the bot token when prompted by the OS credential tool.")
+        secrets.store_secret_interactive(TOKEN_ACCOUNT)
+        console.print("token stored in the OS credential store")
+
+    def mutate(tg: Any) -> None:
+        if user_id:
+            tg.allowed_user_ids = sorted(set(user_id))
+        if token_source:
+            if token_source not in ("keychain", "env"):
+                fail("--token-source must be keychain or env")
+            tg.token_source = token_source
+        if allow_remote_execution is not None:
+            tg.allow_remote_execution = allow_remote_execution
+        if allow_remote_approval is not None:
+            tg.allow_remote_approval = allow_remote_approval
+
+    _update_telegram(mutate)
+    telegram_status()
+
+
+@telegram_app.command("enable")
+def telegram_enable() -> None:
+    """Enable the Telegram interface (requires allowed user ids)."""
+    if not get_app().workspace.telegram.allowed_user_ids:
+        fail("configure allowed user ids first: pos telegram configure --user-id <id>")
+    _update_telegram(lambda tg: setattr(tg, "enabled", True))
+    console.print("telegram enabled; restart the daemon to start polling")
+
+
+@telegram_app.command("disable")
+def telegram_disable() -> None:
+    """Disable the Telegram interface."""
+    _update_telegram(lambda tg: setattr(tg, "enabled", False))
+    console.print("telegram disabled; restart the daemon to stop polling")
+
+
+@telegram_app.command("status")
+def telegram_status() -> None:
+    """Show Telegram configuration (never the token)."""
+    tg = get_app().workspace.telegram
+    console.print(
+        f"enabled: {tg.enabled} · transport: {tg.transport} · token source: {tg.token_source}"
+    )
+    console.print(
+        f"allowed user ids: {tg.allowed_user_ids or 'none'} · private chats only: "
+        f"{tg.private_chats_only}"
+    )
+    console.print(
+        f"remote execution: {tg.allow_remote_execution} · remote approval: "
+        f"{tg.allow_remote_approval} · remote merge: {tg.allow_remote_merge} "
+        f"(merge is never automated)"
+    )
+
+
+@telegram_app.command("doctor")
+def telegram_doctor() -> None:
+    """Check Telegram prerequisites without contacting Telegram."""
+    from projectos.interfaces.telegram.bot import TOKEN_ACCOUNT, TOKEN_ENV
+
+    a = get_app()
+    tg = a.workspace.telegram
+    try:
+        import telegram  # noqa: F401
+
+        ptb = True
+    except ImportError:
+        ptb = False
+    token = secrets.get_secret(TOKEN_ACCOUNT, tg.token_source, TOKEN_ENV)
+    checks = [
+        ("python-telegram-bot installed", ptb, "install projectos[telegram]"),
+        ("token available", bool(token), f"source: {tg.token_source}"),
+        ("allowed user ids configured", bool(tg.allowed_user_ids), ""),
+        ("private chats only", tg.private_chats_only, ""),
+        ("enabled", tg.enabled, "pos telegram enable"),
+        ("daemon running", run_service.daemon_running(a), "pos daemon start"),
+    ]
+    for name, ok, hint in checks:
+        console.print(
+            f"[{'green' if ok else 'yellow'}]{'ok  ' if ok else 'todo'}[/] {name} [dim]{hint}[/dim]"
+        )
+
+
+# =============================================================== entry point
+def main() -> None:
+    try:
+        app()
+    except ProjectOSError as exc:
+        err.print(f"[red]error:[/red] {escape(str(exc))}")
+        sys.exit(exc.exit_code)
+    except ValidationError as exc:  # pragma: no cover - subclass of ProjectOSError
+        err.print(f"[red]error:[/red] {exc}")
+        sys.exit(4)
+
+
+if __name__ == "__main__":
+    main()

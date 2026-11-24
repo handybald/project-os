@@ -1,0 +1,40 @@
+schema_version: 1
+
+project:
+  id: project-os
+  name: "Project OS"
+  task_prefix: POS
+  management_dir: management
+
+git:
+  base_branch: "main"
+  isolate_worktree: true
+
+# Role -> provider assignment (mock, codex, claude, antigravity). Unset roles inherit the workspace.
+agents: {}
+
+execution:
+  autonomy_level: 2
+  allow_local_commits: false
+  allow_push: false
+  auto_merge: false
+
+# Commands are argv arrays and are executed WITHOUT a shell. Only list commands you trust.
+verification:
+  test_commands: [[uv, run, pytest, -q]]
+  lint_commands: [[uv, run, ruff, check, src, tests]]
+  typecheck_commands: [[uv, run, mypy]]
+
+approval:
+  product_decisions: true
+  major_architecture_changes: true
+  new_dependencies: true
+  production_deployment: true
+  destructive_operations: true
+
+telegram:
+  enabled: true
+  allow_remote_execution: false
+
+# Extra documents (relative to the repo root) always included in agent context.
+context: []

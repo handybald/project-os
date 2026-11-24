@@ -1,0 +1,6 @@
+# Security Policy
+
+- Secrets live in the OS credential store, never in repositories, prompts, logs, or chat messages.
+- Remote (Telegram) control is disabled by default and limited to allowlisted numeric user ids.
+- Production deployment, merges, credential changes, and destructive operations are denied
+  for autonomous execution.

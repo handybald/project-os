@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: uv sync --locked
+      - name: Format
+        run: uv run ruff format --check src tests
+      - name: Lint
+        run: uv run ruff check src tests
+      - name: Type check
+        run: uv run mypy
+      - name: Tests (deterministic; live provider tests are deselected)
+        run: |
+          git config --global user.email ci@example.com
+          git config --global user.name ci
+          git config --global init.defaultBranch main
+          uv run pytest
+      - name: Build
+        run: uv build
+      - name: Install smoke test
+        run: |
+          uv venv /tmp/pos-smoke
+          uv pip install --python /tmp/pos-smoke/bin/python dist/*.whl
+          /tmp/pos-smoke/bin/pos version
+          POS_CONFIG_DIR=/tmp/pc POS_STATE_DIR=/tmp/ps /tmp/pos-smoke/bin/pos workspace init /tmp/ws --dry-run

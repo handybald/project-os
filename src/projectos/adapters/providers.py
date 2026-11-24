@@ -1,0 +1,266 @@
+"""Real CLI adapters. Flags were verified against the installed CLIs' --help output:
+
+- codex-cli 0.163: `codex exec [OPTIONS] -` (prompt on stdin),
+  `--sandbox read-only|workspace-write`,
+  `-C <dir>`, `--output-schema <file>`, `-o <file>` (last message), `--json` (JSONL events), `-m`.
+- Claude Code 2.1: `claude -p` (prompt on stdin), `--output-format json`, `--json-schema <json>`,
+  `--permission-mode plan|acceptEdits`, `--permission-prompts none`, `--allowedTools`, `--model`,
+  `--resume <id>`.
+- Antigravity (agy) 1.5: `agy -p <prompt>` (prompt is an argv element, no shell), `--output-format
+  json`, `--json-schema <json>`, `--mode plan|accept-edits`, `--sandbox`, `--model`,
+  `--print-timeout`. Its JSON output shape is not documented in --help; parsing is defensive and
+  the adapter is marked experimental.
+
+None of the adapters ever passes bypass/dangerous permission flags.
+"""
+
+from __future__ import annotations
+
+import json
+import shlex
+from typing import Any
+
+from projectos.adapters.base import (
+    AgentRequest,
+    AgentResponse,
+    ProviderAdapter,
+    harness_result,
+    parse_or_invalid,
+)
+from projectos.daemon.process_manager import ProcessResult
+from projectos.models.result import ResultStatus
+
+FORBIDDEN_FLAGS = (
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--dangerously-skip-permissions",
+    "--allow-dangerously-skip-permissions",
+    "bypassPermissions",
+    "danger-full-access",
+    "--dangerously-bypass-hook-trust",
+)
+
+
+def assert_safe(argv: list[str]) -> None:
+    for a in argv[1:]:
+        if a in FORBIDDEN_FLAGS:
+            raise AssertionError(f"refusing to pass dangerous flag {a}")
+
+
+class CodexAdapter(ProviderAdapter):
+    name = "codex"
+    executable = "codex"
+
+    def capabilities(self) -> dict[str, bool]:
+        return {
+            "structured_output": True,
+            "read_only_mode": True,
+            "workspace_write": True,
+            "session_id": True,
+            "session_continuation": False,
+            "usage_reporting": True,
+            "cost_reporting": False,
+            "streaming_logs": True,
+        }
+
+    def sandbox(self) -> str:
+        return "provider-native (codex --sandbox read-only|workspace-write)"
+
+    def build(self, req: AgentRequest, exe: str) -> tuple[list[str], str | None]:
+        schema = self.write_schema(req)
+        last = req.run_dir / f"{req.invocation_key}.last.json"
+        argv = [
+            exe,
+            "exec",
+            "--sandbox",
+            "read-only" if req.access == "read" else "workspace-write",
+            "-C",
+            str(req.cwd),
+            "--json",
+            "--color",
+            "never",
+            "-o",
+            str(last),
+        ]
+        if schema:
+            argv += ["--output-schema", str(schema)]
+        if req.model:
+            argv += ["-m", req.model]
+        argv.append("-")
+        assert_safe(argv)
+        return argv, req.prompt
+
+    def normalize(self, req: AgentRequest, proc: ProcessResult) -> AgentResponse:
+        session = None
+        usage: dict[str, Any] | None = None
+        for line in proc.stdout.splitlines():
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            session = ev.get("thread_id") or ev.get("session_id") or session
+            if isinstance(ev.get("usage"), dict):
+                usage = ev["usage"]
+        last = req.run_dir / f"{req.invocation_key}.last.json"
+        text = last.read_text(encoding="utf-8") if last.exists() else ""
+        result = (
+            parse_or_invalid(text)
+            if text.strip()
+            else harness_result(ResultStatus.INVALID_OUTPUT, "codex produced no final message")
+        )
+        return AgentResponse(result, proc.exit_code, session, None, usage, proc.stdout, proc.stderr)
+
+
+class ClaudeAdapter(ProviderAdapter):
+    name = "claude"
+    executable = "claude"
+
+    def capabilities(self) -> dict[str, bool]:
+        return {
+            "structured_output": True,
+            "read_only_mode": True,
+            "workspace_write": True,
+            "session_id": True,
+            "session_continuation": True,
+            "usage_reporting": True,
+            "cost_reporting": True,
+            "streaming_logs": False,
+        }
+
+    def sandbox(self) -> str:
+        return (
+            "provider permission modes (plan = read-only, acceptEdits = file edits only; "
+            "other tools denied unless allow-listed); not an OS sandbox"
+        )
+
+    def build(self, req: AgentRequest, exe: str) -> tuple[list[str], str | None]:
+        argv = [exe, "-p", "--output-format", "json", "--permission-prompts", "none"]
+        if req.schema:
+            argv += ["--json-schema", json.dumps(req.schema)]
+        if req.access == "read":
+            argv += ["--permission-mode", "plan"]
+        else:
+            argv += ["--permission-mode", "acceptEdits"]
+            tools = [f"Bash({shlex.join(cmd)}:*)" for cmd in req.allowed_commands]
+            if tools:
+                argv += ["--allowedTools", ",".join(tools)]
+        if req.model:
+            argv += ["--model", req.model]
+        if req.session_id:
+            argv += ["--resume", req.session_id]
+        assert_safe(argv)
+        return argv, req.prompt
+
+    def normalize(self, req: AgentRequest, proc: ProcessResult) -> AgentResponse:
+        try:
+            data = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else {}
+        except (json.JSONDecodeError, IndexError):
+            data = {}
+        if not isinstance(data, dict) or not data:
+            return AgentResponse(
+                parse_or_invalid(proc.stdout),
+                proc.exit_code,
+                raw_stdout=proc.stdout,
+                raw_stderr=proc.stderr,
+            )
+        session = data.get("session_id")
+        cost = data.get("total_cost_usd")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+        if data.get("is_error"):
+            msg = str(data.get("result") or data.get("subtype") or "error")
+            low = msg.lower()
+            status = (
+                ResultStatus.AUTHENTICATION_REQUIRED
+                if "log" in low and "in" in low
+                else ResultStatus.RATE_LIMITED
+                if "limit" in low
+                else ResultStatus.FAILURE
+            )
+            result = harness_result(status, f"claude reported an error: {msg[:500]}")
+        elif isinstance(data.get("structured_output"), dict):
+            result = parse_or_invalid(data["structured_output"])
+        else:
+            result = parse_or_invalid(str(data.get("result", "")))
+        return AgentResponse(
+            result,
+            proc.exit_code,
+            session,
+            float(cost) if isinstance(cost, (int, float)) else None,
+            usage,
+            proc.stdout,
+            proc.stderr,
+        )
+
+
+class AntigravityAdapter(ProviderAdapter):
+    name = "antigravity"
+    executable = "agy"
+
+    def capabilities(self) -> dict[str, bool]:
+        return {
+            "structured_output": True,
+            "read_only_mode": True,
+            "workspace_write": True,
+            "session_id": False,
+            "session_continuation": False,
+            "usage_reporting": False,
+            "cost_reporting": False,
+            "streaming_logs": False,
+            "experimental": True,
+        }
+
+    def sandbox(self) -> str:
+        return "provider modes (--mode plan|accept-edits) plus --sandbox terminal restrictions"
+
+    def build(self, req: AgentRequest, exe: str) -> tuple[list[str], str | None]:
+        argv = [
+            exe,
+            "--output-format",
+            "json",
+            "--sandbox",
+            "--mode",
+            "plan" if req.access == "read" else "accept-edits",
+            "--print-timeout",
+            f"{int(req.timeout)}s",
+        ]
+        if req.schema:
+            argv += ["--json-schema", json.dumps(req.schema)]
+        if req.model:
+            argv += ["--model", req.model]
+        argv += ["-p", req.prompt]  # argv element; never shell-interpreted
+        assert_safe(argv)
+        return argv, None
+
+    def normalize(self, req: AgentRequest, proc: ProcessResult) -> AgentResponse:
+        text = proc.stdout.strip()
+        try:
+            data = json.loads(text) if text else None
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            for key in ("structured_output", "output", "result", "response", "text"):
+                val = data.get(key)
+                if isinstance(val, dict):
+                    return AgentResponse(
+                        parse_or_invalid(val),
+                        proc.exit_code,
+                        raw_stdout=proc.stdout,
+                        raw_stderr=proc.stderr,
+                    )
+                if isinstance(val, str) and val.strip():
+                    return AgentResponse(
+                        parse_or_invalid(val),
+                        proc.exit_code,
+                        raw_stdout=proc.stdout,
+                        raw_stderr=proc.stderr,
+                    )
+            return AgentResponse(
+                parse_or_invalid(data),
+                proc.exit_code,
+                raw_stdout=proc.stdout,
+                raw_stderr=proc.stderr,
+            )
+        return AgentResponse(
+            parse_or_invalid(text), proc.exit_code, raw_stdout=proc.stdout, raw_stderr=proc.stderr
+        )

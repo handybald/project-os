@@ -1,0 +1,70 @@
+"""Path containment and secret redaction helpers.
+
+Redaction is best effort: it removes registered secret values and common token
+patterns, but cannot guarantee that every secret is removed.
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+from pathlib import Path
+
+from projectos.exceptions import PathSecurityError
+
+
+def safe_join(root: Path, relative: str | Path) -> Path:
+    """Resolve `relative` under `root`, rejecting traversal and symlink escapes."""
+    rel = Path(relative)
+    if rel.is_absolute():
+        raise PathSecurityError(f"absolute path not allowed: {relative}")
+    if any(part == ".." for part in rel.parts):
+        raise PathSecurityError(f"path traversal not allowed: {relative}")
+    root_r = root.resolve()
+    target = (root_r / rel).resolve()
+    if target != root_r and root_r not in target.parents:
+        raise PathSecurityError(f"path escapes {root}: {relative}")
+    return target
+
+
+def ensure_within(root: Path, path: Path) -> Path:
+    root_r = root.resolve()
+    target = path.resolve()
+    if target != root_r and root_r not in target.parents:
+        raise PathSecurityError(f"{path} is outside {root}")
+    return target
+
+
+_PATTERNS = [
+    re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b"),  # Telegram bot tokens
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),  # OpenAI/Anthropic-style API keys
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),  # GitHub tokens
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS access key ids
+    re.compile(r"(?i)(authorization:\s*bearer\s+)[A-Za-z0-9._~+/-]+=*"),
+]
+
+
+class Redactor:
+    def __init__(self) -> None:
+        self._values: set[str] = set()
+        self._lock = threading.Lock()
+
+    def register(self, value: str | None) -> None:
+        if value and len(value) >= 6:
+            with self._lock:
+                self._values.add(value)
+
+    def __call__(self, text: str) -> str:
+        with self._lock:
+            values = sorted(self._values, key=len, reverse=True)
+        for v in values:
+            text = text.replace(v, "[REDACTED]")
+        for pat in _PATTERNS:
+            if pat.groups:
+                text = pat.sub(lambda m: m.group(1) + "[REDACTED]", text)
+            else:
+                text = pat.sub("[REDACTED]", text)
+        return text
+
+
+redact = Redactor()

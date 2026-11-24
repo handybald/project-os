@@ -1,0 +1,40 @@
+# CLI Reference
+
+Global: `pos [--workspace PATH] <command>`. Most listing commands accept `--json`.
+Exit codes: 0 ok · 1 generic · 2 config · 3 not found · 4 validation · 5 policy · 6 conflict ·
+7 git · 8 provider · 9 daemon.
+
+| Command | Purpose |
+|---|---|
+| `pos version` / `pos doctor [--json]` | versions; environment, workspace, task validity, providers, daemon |
+| `pos workspace init PATH [--dry-run] [--no-default]` | create/complete workspace (non-destructive) |
+| `pos workspace status\|configure\|doctor` | summary; `--provider role=prov --autonomy N`; alias of doctor |
+| `pos init [PATH] [--id --name --prefix --management-dir --integrate-agents --dry-run --no-register]` | add management layer to a repo |
+| `pos register PATH [--init]` / `pos unregister ID` / `pos projects` | registry |
+| `pos status [PROJECT]` / `pos report [PROJECT] [--write]` | evidence-based status/report |
+| `pos onboard PROJECT [--agent]` | read-only discovery → `Reports/Onboarding-Report.md` |
+| `pos configure PROJECT --test-cmd '["pytest","-q"]' --provider role=prov --autonomy N` | edit project config |
+| `pos tasks [PROJECT] [--status S] [--all]` | list tasks |
+| `pos task show\|create\|validate\|status` | task operations |
+| `pos plan PROJECT "objective"` | planning workflow (read-only) |
+| `pos run PROJECT "objective" [--workflow W] [--detach]` / `pos run PROJECT --task ID` | start a run |
+| `pos run status RUN` / `pos runs` / `pos logs RUN [--full]` | inspect runs |
+| `pos pause\|resume\|cancel RUN` | run control (via daemon if running) |
+| `pos review PROJECT [TASK]` | read-only code-review workflow |
+| `pos ask PROJECT ROLE "question"` | read-only consultation |
+| `pos decisions [--all]` / `pos decision show DEC` | decisions |
+| `pos decide DEC --option ID [--note] [--no-continue]` / `pos approve DEC` | resolve; the run continues |
+| `pos sync` / `pos dashboard` / `pos obsidian doctor` | vault |
+| `pos daemon start [--foreground] [--no-telegram]\|status\|stop\|logs\|install-service [--dry-run]\|uninstall-service` | daemon |
+| `pos telegram configure [--user-id N] [--store-token] [--allow-remote-execution] [--allow-remote-approval]\|enable\|disable\|status\|doctor` | Telegram |
+| `pos providers list` / `pos providers smoke NAME --yes` | adapters; explicit live smoke test |
+| `pos migrate [PROJECT] [--dry-run]` | safe template migrations |
+| `pos hooks install\|uninstall [PROJECT]` / `pos hooks run --repo PATH` | validation hook |
+| `pos policies` / `pos workflows` | enforcement catalog; available workflows |
+
+## Deviations from the original target interface
+
+- `pos task FIN-001` → `pos task show FIN-001` (a Typer group cannot also take a positional id).
+- `pos run status RUN` is supported by treating `status` as a reserved project name.
+- Added: `pos providers`, `pos policies`, `pos workflows`, `pos approve`, `pos task status`,
+  `pos hooks run`.

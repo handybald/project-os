@@ -1,0 +1,103 @@
+# Project OS
+
+A local-first, multi-project control plane for AI-assisted software development.
+
+Project OS keeps project knowledge in version-controlled Markdown, runs deterministic
+workflows that coordinate AI coding agents (Codex CLI, Claude Code, Antigravity, or a
+deterministic mock), pauses for human decisions, and records verification evidence before
+anything is called "done". You interact through the `pos` CLI, a central Obsidian vault, and
+optionally a Telegram bot.
+
+> **Status: 0.1.0, pre-release.** See [Known Limitations](docs/KnownLimitations.md) for exactly
+> what is and is not verified. Real provider adapters are implemented against the installed
+> CLIs' `--help` output and tested with fake executables. They have **not** been exercised
+> against live models in the automated suite (see `pos providers smoke`).
+
+## What works today
+
+| Area | Status |
+|---|---|
+| Install (`uv tool install`, `uvx`), `pos` entry point | implemented, wheel install verified |
+| Workspace + project init (idempotent, dry-run, non-destructive, manifest/migrations) | implemented, tested |
+| Tasks (Markdown + validated frontmatter, state machine, dependency cycles, evidence-gated `done`) | implemented, tested |
+| Decisions (pending requests in SQLite, durable records in repo, single-use, versioned, expiring) | implemented, tested |
+| Workflow engine (YAML workflows, gates, repair/review loops, limits, pause/resume/cancel, recovery) | implemented, tested with the mock provider |
+| Git worktree isolation, protected-path enforcement, optional local commits | implemented, tested |
+| Context builder (L0–L4, manifests with hashes) and role prompts | implemented, tested |
+| Provider adapters: mock / codex / claude / antigravity | mock tested end to end; real adapters tested with fake CLIs only |
+| Daemon (job queue, fair scheduling, project locks, Unix-socket IPC, recovery, launchd/systemd units) | implemented, tested (service install not exercised) |
+| Obsidian vault (dashboards, symlink or read-only mirror linking) | implemented, tested |
+| Telegram (allowlist, dedupe, idempotent runs, decision buttons, notifications outbox) | implemented, tested with an in-memory transport; no live bot test |
+
+## Install
+
+Requires Python ≥ 3.12, git, and [uv](https://docs.astral.sh/uv/).
+
+```bash
+# one-off
+uvx --from git+https://github.com/OWNER/project-os.git@v0.1.0 pos version
+# persistent
+uv tool install "git+https://github.com/OWNER/project-os.git@v0.1.0"
+# with Telegram support
+uv tool install "projectos[telegram] @ git+https://github.com/OWNER/project-os.git@v0.1.0"
+```
+
+(`OWNER` is a placeholder: the repository has not been published.) From a local checkout:
+`uv tool install .` or `uv sync && uv run pos --help`.
+
+## Five-minute demo (mock provider, no AI calls)
+
+```bash
+pos workspace init ~/Development/workspace          # central vault + workspace.yaml
+mkdir /tmp/demo && cd /tmp/demo && git init -q -b main \
+  && echo "print('hi')" > app.py && git add . && git commit -qm init
+pos init . --id demo --prefix DEM                   # adds AGENTS.md, .projectos/, management/
+pos configure demo --test-cmd '["python3","-c","import greet; assert greet.greet()==\"hello\""]'
+cat > .projectos/mock-scenario.yaml <<'EOF'
+roles:
+  architecture:
+    - status: decision_required
+      summary: Need a choice
+      decision_requests:
+        - question: Plain text or JSON?
+          options: [{id: A, label: Plain text}, {id: B, label: JSON}]
+    - {status: success, summary: Plan, details: "1. add greet.py"}
+  implementation:
+    - status: success
+      summary: Added greet.py
+      write_files: {greet.py: "def greet():\n    return 'hello'\n"}
+EOF
+pos task create demo -t "Add greeting" -c "greet() returns hello" --ready
+pos run demo --task DEM-001          # pauses: DEC-001 decision required
+pos decide DEC-001 --option A        # resumes the architect, implements, tests, reviews…
+pos approve DEC-002                  # final human approval → task done
+pos sync                             # dashboards in the vault
+pos task show DEM-001 && cat management/Tasks/DEM-001/verification.md
+```
+
+The implementation lives on branch `feature/DEM-001-add-greeting` in an isolated worktree
+under the state directory; your working tree is never modified, stashed, or committed.
+
+## Using real agents
+
+```bash
+pos providers list                         # installed CLIs, versions, sandbox model
+pos workspace configure --provider developer=codex --provider reviewer=claude
+pos providers smoke claude --yes           # explicit live check (uses your CLI login/quota)
+```
+
+Agents run through their own authenticated CLIs with read-only modes for analysis roles and
+workspace-write modes for the developer. Project OS never passes "dangerous"/bypass flags.
+
+## Documentation
+
+- [User Guide](docs/UserGuide.md) · [Installation](docs/Installation.md) · [CLI Reference](docs/CLI.md)
+- [Configuration Reference](docs/Configuration.md) · [Workflow Specification](docs/Workflows.md)
+- [Architecture](docs/Architecture.md) · [Agent Protocol](docs/AgentProtocol.md) · [Threat Model](docs/ThreatModel.md)
+- [Developer Guide](docs/DeveloperGuide.md) · [Known Limitations](docs/KnownLimitations.md) · [ADRs](docs/adr/)
+- Project management of Project OS itself: [`management/`](management/Overview.md)
+
+## License
+
+Not yet chosen (pending owner decision, see `management/Decisions/`). Until a license is
+added, no rights are granted beyond viewing.

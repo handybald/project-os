@@ -1,0 +1,40 @@
+schema_version: 1
+
+project:
+  id: {{ id }}
+  name: {{ name | tojson }}
+  task_prefix: {{ prefix }}
+  management_dir: {{ mgmt }}
+
+git:
+  base_branch: {{ base_branch | tojson }}
+  isolate_worktree: true
+
+# Role -> provider assignment (mock, codex, claude, antigravity). Unset roles inherit the workspace.
+agents: {}
+
+execution:
+  autonomy_level: 2
+  allow_local_commits: false
+  allow_push: false
+  auto_merge: false
+
+# Commands are argv arrays and are executed WITHOUT a shell. Only list commands you trust.
+verification:
+  test_commands: []
+  lint_commands: []
+  typecheck_commands: []
+
+approval:
+  product_decisions: true
+  major_architecture_changes: true
+  new_dependencies: true
+  production_deployment: true
+  destructive_operations: true
+
+telegram:
+  enabled: true
+  allow_remote_execution: false
+
+# Extra documents (relative to the repo root) always included in agent context.
+context: []

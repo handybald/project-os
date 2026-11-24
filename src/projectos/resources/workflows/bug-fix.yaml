@@ -1,0 +1,69 @@
+schema_version: 1
+name: bug-fix
+version: 1
+description: Diagnose and fix a defect with verification, review, and approval.
+initial_state: architecture
+creates_task: true
+requires_worktree: true
+
+states:
+  architecture:
+    type: agent
+    role: architect
+    access: read
+    transitions: {success: policy_check, decision_required: decision_gate, blocked: blocked, failure: blocked}
+  decision_gate:
+    type: human_gate
+    gate: decision
+    description: Resume the state that asked for the decision, with the decision in its context.
+    transitions: {resolved: $return, rejected: blocked}
+  policy_check:
+    type: policy
+    transitions: {approved: implementation, decision_required: policy_gate, rejected: blocked}
+  policy_gate:
+    type: human_gate
+    gate: decision
+    transitions: {resolved: implementation, rejected: blocked}
+  implementation:
+    type: agent
+    role: developer
+    access: write
+    repair_target: true
+    task_status: in_progress
+    transitions: {success: testing, decision_required: decision_gate, blocked: blocked, failure: blocked}
+  testing:
+    type: deterministic
+    commands_from: [lint, typecheck, test]
+    transitions: {success: review, skipped: review, failure: implementation}
+  review:
+    type: agent
+    role: reviewer
+    access: read
+    review: true
+    task_status: in_review
+    transitions: {review_approved: documentation, review_rejected: implementation, decision_required: decision_gate, failure: blocked}
+  documentation:
+    type: agent
+    role: knowledge_curator
+    access: write
+    transitions: {success: final_verification, failure: blocked, blocked: blocked}
+  final_verification:
+    type: deterministic
+    commands_from: [lint, typecheck, test]
+    transitions: {success: integration, skipped: integration, failure: implementation}
+  integration:
+    type: action
+    action: prepare_integration
+    transitions: {success: awaiting_approval, failure: blocked}
+  awaiting_approval:
+    type: human_gate
+    gate: approval
+    transitions: {approved: completed, rejected: blocked}
+  completed: {type: terminal, result: completed}
+  blocked: {type: terminal, result: blocked}
+
+limits:
+  max_agent_calls: 20
+  max_repair_iterations: 5
+  max_review_iterations: 3
+  max_duration_minutes: 120

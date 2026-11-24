@@ -1,0 +1,1431 @@
+"""Deterministic workflow engine.
+
+The engine — never an agent — decides transitions, permissions, gates, and limits.
+Agents supply structured results; any result that is invalid or not permitted in the
+current state is treated as a failure. A checkpoint is persisted before and after every
+state, so runs survive restarts and pause/resume at well-defined points.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import signal
+import time
+import uuid
+from datetime import UTC, datetime
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import ValidationError as PydValidationError
+
+from projectos.adapters import get_adapter
+from projectos.adapters.base import AgentRequest
+from projectos.config import (
+    effective_agent,
+    effective_approval,
+    effective_execution,
+)
+from projectos.core.context_builder import ContextBuilder
+from projectos.core.decision_manager import DecisionManager
+from projectos.core.event_bus import EventBus
+from projectos.core.policy_engine import PolicyEngine
+from projectos.core.task_manager import TaskManager
+from projectos.daemon.process_manager import run_process, scrubbed_env
+from projectos.exceptions import (
+    ConfigError,
+    ConflictError,
+    GitError,
+    InvalidTransitionError,
+    NotFoundError,
+    PolicyViolation,
+    ValidationError,
+)
+from projectos.integrations import git
+from projectos.models.decision import DecisionOption, DecisionRequest
+from projectos.models.event import Event
+from projectos.models.result import AgentResult, ResultStatus, result_json_schema
+from projectos.models.run import Checkpoint, RunStatus
+from projectos.models.task import Task, TaskStatus
+from projectos.models.workflow import RETURN, StateDef, WorkflowDef
+from projectos.security import redact
+from projectos.services.workspace_service import App, ProjectHandle
+from projectos.storage.markdown import atomic_write
+
+log = logging.getLogger(__name__)
+
+HARNESS_PAUSE = {ResultStatus.AUTHENTICATION_REQUIRED, ResultStatus.RATE_LIMITED}
+WRITE_SAFE_RECOVERY = {"deterministic", "policy"}
+
+
+def load_workflow(
+    name: str, project: ProjectHandle | None, workspace_root: Path | None
+) -> WorkflowDef:
+    if not name.replace("-", "").isalnum():
+        raise ValidationError(f"invalid workflow name {name!r}")
+    candidates: list[tuple[str, str]] = []
+    if project:
+        p = project.root / ".projectos" / "workflows" / f"{name}.yaml"
+        if p.exists():
+            candidates.append((str(p), p.read_text(encoding="utf-8")))
+    if workspace_root:
+        p = workspace_root / "Workflows" / f"{name}.yaml"
+        if p.exists():
+            candidates.append((str(p), p.read_text(encoding="utf-8")))
+    res = resources.files("projectos.resources").joinpath("workflows", f"{name}.yaml")
+    if res.is_file():
+        candidates.append((f"builtin:{name}", res.read_text(encoding="utf-8")))
+    if not candidates:
+        raise NotFoundError(f"workflow {name!r} not found")
+    source, text = candidates[0]
+    try:
+        return WorkflowDef.model_validate(yaml.safe_load(text))
+    except (PydValidationError, yaml.YAMLError) as exc:
+        raise ConfigError(f"invalid workflow {source}:\n{exc}") from exc
+
+
+def builtin_workflows() -> list[str]:
+    root = resources.files("projectos.resources").joinpath("workflows")
+    return sorted(p.name[:-5] for p in root.iterdir() if p.name.endswith(".yaml"))
+
+
+def _now() -> str:
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class Orchestrator:
+    def __init__(self, app: App, events: EventBus | None = None, owner: str | None = None) -> None:
+        self.app = app
+        self.store = app.store
+        self.events = events or EventBus(app.store, app.workspace)
+        self.decisions = DecisionManager(app.store)
+        self.owner = owner or f"{app.host_id}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+        self.cancel_events: dict[str, asyncio.Event] = {}
+
+    # ================================================================== helpers
+    def _ctx(self, project_id: str) -> tuple[ProjectHandle, PolicyEngine]:
+        proj = self.app.project(project_id)
+        ws = self.app.workspace
+        ex = effective_execution(ws, proj.config)
+        pe = PolicyEngine(ws, proj.config, ex, effective_approval(ws, proj.config))
+        return proj, pe
+
+    def _emit(
+        self, type_: str, run: dict[str, Any] | None = None, message: str = "", **data: Any
+    ) -> None:
+        self.events.publish(
+            Event(
+                type=type_,  # type: ignore[arg-type]
+                project=run["project"] if run else data.pop("project", None),
+                run_id=run["id"] if run else None,
+                task_id=run.get("task_id") if run else None,
+                message=redact(message),
+                data=data,
+            )
+        )
+
+    def run_dir(self, run_id: str) -> Path:
+        d = self.app.paths.runs_dir / run_id
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+        return d
+
+    def _set_task(
+        self,
+        proj: ProjectHandle,
+        task_id: str | None,
+        status: TaskStatus,
+        force: bool = False,
+        **fields: Any,
+    ) -> None:
+        if not task_id:
+            return
+        tm = TaskManager(proj)
+        try:
+            tm.transition(task_id, status, force=force, **fields)
+        except InvalidTransitionError as exc:
+            log.warning("task status not updated: %s", exc)
+
+    # ================================================================== creation
+    def create_run(
+        self,
+        project_id: str,
+        workflow_name: str,
+        *,
+        objective: str = "",
+        task_id: str | None = None,
+        origin: str = "cli",
+        idempotency_key: str | None = None,
+    ) -> str:
+        proj, pe = self._ctx(project_id)
+        wf = load_workflow(workflow_name, proj, self.app.workspace_root)
+        writes = any(s.access == "write" for s in wf.states.values() if s.type == "agent")
+        decision = pe.can_start_run(origin, writes=writes)
+        self.store.audit(
+            actor=origin,
+            channel=origin,
+            action="run.create",
+            target=f"{project_id}:{workflow_name}",
+            allowed=decision.outcome == "approved",
+            detail={"reasons": decision.reasons, "task": task_id},
+        )
+        if decision.outcome != "approved":
+            raise PolicyViolation("; ".join(decision.reasons))
+        if idempotency_key:
+            existing = self.store.run_by_key(idempotency_key)
+            if existing:
+                return existing
+        tm = TaskManager(proj)
+        if task_id:
+            task = tm.load(task_id)
+            if task.meta.status not in (TaskStatus.READY, TaskStatus.BLOCKED):
+                raise InvalidTransitionError(
+                    f"{task_id} is {task.meta.status}; only ready or blocked tasks can be run"
+                )
+            active = self.store.list_runs(
+                project=project_id,
+                statuses=[
+                    s.value
+                    for s in RunStatus
+                    if s
+                    not in (
+                        RunStatus.COMPLETED,
+                        RunStatus.FAILED,
+                        RunStatus.CANCELLED,
+                        RunStatus.BLOCKED,
+                    )
+                ],
+            )
+            if any(r["task_id"] == task_id for r in active):
+                raise ConflictError(f"{task_id} already has an active run")
+            objective = objective or task.meta.title
+        elif wf.creates_task:
+            if not objective.strip():
+                raise ValidationError("an objective or --task is required")
+            ttype = {
+                "bug-fix": "bug",
+                "refactoring": "refactor",
+                "documentation": "docs",
+                "research": "research",
+                "code-review": "review",
+                "project-health": "research",
+            }.get(workflow_name, "feature")
+            task = tm.create(
+                title=objective.strip().splitlines()[0][:200],
+                objective=objective,
+                task_type=ttype,
+                status="ready",
+                acceptance_criteria=[f"The objective is achieved: {objective.strip()}"],
+            )
+            task_id = task.id
+            self._emit("task.created", None, f"{task.id} created", project=project_id, task=task.id)
+        run_id = self.store.create_run(
+            project=project_id,
+            workflow=workflow_name,
+            objective=objective,
+            task_id=task_id,
+            checkpoint=Checkpoint(state=wf.initial_state),
+            origin=origin,
+            idempotency_key=idempotency_key,
+        )
+        if task_id:
+            self._set_task(proj, task_id, TaskStatus.READY, run_id=run_id)
+        self._emit("run.queued", self.store.get_run(run_id), f"{run_id} queued ({workflow_name})")
+        return run_id
+
+    # ================================================================== control
+    def request_pause(self, run_id: str, actor: str = "cli") -> str:
+        run = self.store.get_run(run_id)
+        status = RunStatus(run["status"])
+        if status == RunStatus.QUEUED:
+            self.store.update_run(
+                run_id, status=RunStatus.PAUSED, expected_status=[RunStatus.QUEUED]
+            )
+            result = "paused"
+        elif status == RunStatus.RUNNING:
+            self.store.update_run(
+                run_id,
+                status=RunStatus.PAUSING,
+                pause_requested=True,
+                expected_status=[RunStatus.RUNNING],
+            )
+            result = "pausing (will stop at the next safe checkpoint)"
+        else:
+            raise ConflictError(f"{run_id} is {status.value}; cannot pause")
+        self.store.audit(
+            actor=actor, channel=actor, action="run.pause", target=run_id, allowed=True
+        )
+        return result
+
+    def request_resume(self, run_id: str, actor: str = "cli") -> str:
+        run = self.store.get_run(run_id)
+        status = RunStatus(run["status"])
+        if status not in (RunStatus.PAUSED, RunStatus.INTERRUPTED):
+            raise ConflictError(
+                f"{run_id} is {status.value}; only paused or interrupted runs can be resumed"
+            )
+        cp = self.store.run_checkpoint(run_id)
+        cp.in_flight = None
+        self.store.update_run(
+            run_id,
+            status=RunStatus.QUEUED,
+            checkpoint=cp,
+            pause_requested=False,
+            expected_status=[status],
+        )
+        self.store.audit(
+            actor=actor, channel=actor, action="run.resume", target=run_id, allowed=True
+        )
+        self._emit("run.resumed", self.store.get_run(run_id), f"{run_id} resumed")
+        return "queued"
+
+    def request_cancel(self, run_id: str, actor: str = "cli") -> str:
+        run = self.store.get_run(run_id)
+        status = RunStatus(run["status"])
+        terminal = (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED, RunStatus.BLOCKED)
+        if status in terminal:
+            raise ConflictError(f"{run_id} is already {status.value}")
+        self.store.audit(
+            actor=actor, channel=actor, action="run.cancel", target=run_id, allowed=True
+        )
+        if status in (RunStatus.RUNNING, RunStatus.PAUSING, RunStatus.CANCELLING):
+            self.store.update_run(run_id, status=RunStatus.CANCELLING, cancel_requested=True)
+            ev = self.cancel_events.get(run_id)
+            if ev:
+                ev.set()
+            return "cancelling"
+        self._finish(run_id, RunStatus.CANCELLED, "cancelled by " + actor)
+        return "cancelled"
+
+    def resolve_decision(
+        self,
+        decision_id: str,
+        option_id: str,
+        *,
+        actor: str,
+        channel: str = "cli",
+        note: str | None = None,
+        expected_version: int | None = None,
+    ) -> DecisionRequest:
+        d = self.decisions.get(decision_id)
+        if d.status.value != "pending":
+            self.store.audit(
+                actor=actor,
+                channel=channel,
+                action="decision.resolve",
+                target=decision_id,
+                allowed=False,
+                detail={"reason": f"already {d.status.value}"},
+            )
+            raise ConflictError(f"{decision_id} is already {d.status.value}")
+        run = self.store.get_run(d.run_id) if d.run_id else None
+        if run:
+            cp = Checkpoint.model_validate_json(run["checkpoint"])
+            gate_ids = cp.pending_decision_id.split(",") if cp.pending_decision_id else []
+            expected = (
+                RunStatus.AWAITING_APPROVAL if d.kind == "approval" else RunStatus.AWAITING_DECISION
+            )
+            if run["status"] != expected.value or decision_id not in gate_ids:
+                self.store.audit(
+                    actor=actor,
+                    channel=channel,
+                    action="decision.resolve",
+                    target=decision_id,
+                    allowed=False,
+                    detail={"reason": "run not waiting on this decision"},
+                )
+                raise ConflictError(
+                    f"{decision_id} is not the decision run {run['id']} is "
+                    f"waiting for (run is {run['status']})"
+                )
+        resolved = self.decisions.resolve(
+            decision_id, option_id, actor=actor, note=note, expected_version=expected_version
+        )
+        self.store.audit(
+            actor=actor,
+            channel=channel,
+            action="decision.resolve",
+            target=decision_id,
+            allowed=True,
+            detail={"option": option_id},
+        )
+        self._emit(
+            "decision.resolved",
+            run,
+            f"{decision_id} resolved: {option_id}",
+            project=d.project,
+            decision=decision_id,
+            option=option_id,
+        )
+        if resolved.record_as_adr or resolved.kind == "decision":
+            with contextlib.suppress(Exception):
+                self.decisions.write_record(self.app.project(d.project), resolved)
+        if run:
+            self._continue_after_gate(run, resolved)
+        return resolved
+
+    def _continue_after_gate(self, run: dict[str, Any], resolved: DecisionRequest) -> None:
+        cp = Checkpoint.model_validate_json(run["checkpoint"])
+        ids = [i for i in (cp.pending_decision_id or "").split(",") if i]
+        statuses = [self.decisions.get(i) for i in ids]
+        if any(s.status.value == "pending" for s in statuses):
+            return  # wait for the remaining decisions of this gate
+        proj, _ = self._ctx(run["project"])
+        wf = load_workflow(run["workflow"], proj, self.app.workspace_root)
+        gate = wf.states[cp.state]
+        rejected = any(
+            (s.option(s.resolved_option or "") or DecisionOption(id="x", label="x")).outcome
+            == "reject"
+            for s in statuses
+        )
+        outcome = (
+            "rejected" if rejected else ("approved" if gate.gate == "approval" else "resolved")
+        )
+        target = gate.transitions[outcome]
+        if target == RETURN:
+            target = cp.gate_return_state or wf.initial_state
+        for s in statuses:
+            opt = s.option(s.resolved_option or "")
+            cp.decisions.append(
+                {
+                    "id": s.id,
+                    "question": s.question,
+                    "option": s.resolved_option,
+                    "label": opt.label if opt else "",
+                    "note": s.resolution_note,
+                    "kind": s.kind,
+                    "by": s.resolved_by,
+                }
+            )
+        self.store.add_transition(run["id"], cp.state, outcome, target)
+        cp.state = target
+        cp.pending_decision_id = None
+        cp.gate_return_state = None
+        self.store.update_run(
+            run["id"],
+            status=RunStatus.QUEUED,
+            checkpoint=cp,
+            expected_status=[RunStatus.AWAITING_DECISION, RunStatus.AWAITING_APPROVAL],
+        )
+        if run.get("task_id") and wf.states[target].type != "terminal":
+            self._set_task(proj, run["task_id"], TaskStatus.IN_PROGRESS)
+
+    # ================================================================== execution
+    async def execute(self, run_id: str, cancel: asyncio.Event | None = None) -> RunStatus:
+        if not self.store.acquire_lease(run_id, self.owner):
+            raise ConflictError(f"{run_id} is being executed by another process")
+        cancel = cancel or asyncio.Event()
+        self.cancel_events[run_id] = cancel
+        heartbeat = asyncio.ensure_future(self._heartbeat(run_id, cancel))
+        try:
+            return await self._execute(run_id, cancel)
+        finally:
+            heartbeat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat
+            self.cancel_events.pop(run_id, None)
+            self.store.release_lease(run_id, self.owner)
+
+    async def _heartbeat(self, run_id: str, cancel: asyncio.Event) -> None:
+        while True:
+            await asyncio.sleep(2)
+            self.store.renew_lease(run_id, self.owner)
+            with contextlib.suppress(NotFoundError):
+                if self.store.get_run(run_id)["cancel_requested"]:
+                    cancel.set()
+
+    async def _execute(self, run_id: str, cancel: asyncio.Event) -> RunStatus:
+        run = self.store.get_run(run_id)
+        status = RunStatus(run["status"])
+        if status != RunStatus.QUEUED:
+            raise ConflictError(f"{run_id} is {status.value}; only queued runs can execute")
+        proj, pe = self._ctx(run["project"])
+        wf = load_workflow(run["workflow"], proj, self.app.workspace_root)
+        ex = pe.execution
+        limits = wf.limits
+        max_calls = min(ex.max_agent_calls, limits.max_agent_calls or ex.max_agent_calls)
+        max_repairs = min(
+            ex.max_repair_iterations,
+            limits.max_repair_iterations
+            if limits.max_repair_iterations is not None
+            else ex.max_repair_iterations,
+        )
+        max_reviews = min(
+            ex.max_review_iterations,
+            limits.max_review_iterations
+            if limits.max_review_iterations is not None
+            else ex.max_review_iterations,
+        )
+        max_seconds = 60 * min(
+            ex.max_duration_minutes, limits.max_duration_minutes or ex.max_duration_minutes
+        )
+        self.store.update_run(run_id, status=RunStatus.RUNNING, expected_status=[RunStatus.QUEUED])
+        run = self.store.get_run(run_id)
+        self._emit(
+            "run.started",
+            run,
+            f"{run_id} started at state {Checkpoint.model_validate_json(run['checkpoint']).state}",
+        )
+        cp = Checkpoint.model_validate_json(run["checkpoint"])
+
+        while True:
+            if cancel.is_set() or self.store.get_run(run_id)["cancel_requested"]:
+                return self._finish(run_id, RunStatus.CANCELLED, "cancelled", cp)
+            if self.store.get_run(run_id)["pause_requested"]:
+                self.store.update_run(
+                    run_id, status=RunStatus.PAUSED, checkpoint=cp, pause_requested=False
+                )
+                self._emit("run.paused", run, f"{run_id} paused at {cp.state}")
+                return RunStatus.PAUSED
+            if cp.elapsed_seconds > max_seconds:
+                return self._block(
+                    run_id, cp, wf, f"duration limit of {max_seconds // 60} minutes exceeded"
+                )
+            state_name = cp.state
+            sdef = wf.states[state_name]
+            if sdef.type == "terminal":
+                return self._terminal(run_id, cp, sdef, proj, wf)
+            if sdef.type == "human_gate":
+                return self._enter_gate(run_id, cp, state_name, sdef, proj, wf)
+
+            visits = cp.state_visits.get(state_name, 0)
+            if sdef.repair_target and visits > 0:
+                cp.repair_iterations += 1
+                if cp.repair_iterations > max_repairs:
+                    return self._block(run_id, cp, wf, f"repair limit ({max_repairs}) exhausted")
+            cp.state_visits[state_name] = visits + 1
+            if sdef.task_status and run.get("task_id"):
+                self._set_task(proj, run["task_id"], TaskStatus(sdef.task_status))
+            cp.in_flight = state_name
+            self.store.update_run(run_id, checkpoint=cp)
+
+            started = time.monotonic()
+            try:
+                if sdef.type == "agent":
+                    if cp.agent_calls >= max_calls:
+                        return self._block(
+                            run_id, cp, wf, f"agent call limit ({max_calls}) exhausted"
+                        )
+                    outcome, note = await self._agent_state(
+                        run, proj, pe, wf, cp, state_name, sdef, cancel
+                    )
+                elif sdef.type == "deterministic":
+                    outcome, note = await self._deterministic_state(
+                        run, proj, cp, state_name, sdef, cancel
+                    )
+                elif sdef.type == "policy":
+                    outcome, note = self._policy_state(run, proj, pe, cp, state_name)
+                elif sdef.type == "action":
+                    outcome, note = self._action_state(run, proj, pe, cp, sdef)
+                else:  # pragma: no cover - schema prevents this
+                    raise ValidationError(f"unknown state type {sdef.type}")
+            except (GitError, PolicyViolation) as exc:
+                cp.elapsed_seconds += time.monotonic() - started
+                return self._block(run_id, cp, wf, str(exc))
+            cp.elapsed_seconds += time.monotonic() - started
+            cp.in_flight = None
+
+            if outcome == "__cancelled__":
+                return self._finish(run_id, RunStatus.CANCELLED, "cancelled", cp)
+            if outcome == "__paused__":
+                self.store.update_run(run_id, status=RunStatus.PAUSED, checkpoint=cp, error=note)
+                self._emit("run.paused", run, f"{run_id} paused: {note}")
+                return RunStatus.PAUSED
+            if outcome == "__blocked__":
+                return self._block(run_id, cp, wf, note)
+            if sdef.review and outcome == "review_rejected":
+                cp.review_iterations += 1
+                self._emit("review.rejected", run, note)
+                if cp.review_iterations > max_reviews:
+                    return self._block(run_id, cp, wf, f"review limit ({max_reviews}) exhausted")
+            elif sdef.review and outcome == "review_approved":
+                self._emit("review.approved", run, note)
+            target = sdef.transitions.get(outcome)
+            if target is None:
+                target = sdef.transitions.get("failure")
+                note = f"outcome {outcome!r} not permitted in {state_name}; treated as failure"
+                outcome = "failure"
+                if target is None:
+                    return self._block(run_id, cp, wf, note)
+            if outcome == "decision_required":
+                cp.gate_return_state = state_name
+            self.store.add_transition(run_id, state_name, outcome, target)
+            cp.state = target
+            self.store.update_run(run_id, checkpoint=cp)
+
+    # ------------------------------------------------------------------ gates
+    def _enter_gate(
+        self,
+        run_id: str,
+        cp: Checkpoint,
+        name: str,
+        sdef: StateDef,
+        proj: ProjectHandle,
+        wf: WorkflowDef,
+    ) -> RunStatus:
+        run = self.store.get_run(run_id)
+        ws = self.app.workspace
+        if sdef.gate == "approval":
+            if not cp.pending_decision_id:
+                d = self._approval_request(run, cp, proj)
+                cp.pending_decision_id = d.id
+            self.store.update_run(run_id, status=RunStatus.AWAITING_APPROVAL, checkpoint=cp)
+            self._set_task(proj, run.get("task_id"), TaskStatus.AWAITING_APPROVAL)
+            self._emit(
+                "approval.required",
+                run,
+                f"{run_id} awaits approval ({cp.pending_decision_id})",
+                decision=cp.pending_decision_id,
+            )
+            return RunStatus.AWAITING_APPROVAL
+        if not cp.pending_decision_id:
+            # A gate reached without a decision (e.g. a custom workflow) asks to continue.
+            d = self.decisions.create(
+                project=proj.id,
+                run_id=run_id,
+                task_id=run.get("task_id"),
+                question=f"Continue run {run_id} past '{name}'?",
+                options=[
+                    DecisionOption(id="continue", label="Continue"),
+                    DecisionOption(id="stop", label="Stop the run", outcome="reject"),
+                ],
+                scope=f"run:{run_id}:state:{name}",
+                ttl_hours=ws.telegram.decision_ttl_hours,
+            )
+            cp.pending_decision_id = d.id
+        self.store.update_run(run_id, status=RunStatus.AWAITING_DECISION, checkpoint=cp)
+        self._set_task(proj, run.get("task_id"), TaskStatus.AWAITING_DECISION)
+        for did in cp.pending_decision_id.split(","):
+            d = self.decisions.get(did)
+            self._emit("decision.required", run, f"{did}: {d.question}", decision=did)
+        return RunStatus.AWAITING_DECISION
+
+    def _approval_request(
+        self, run: dict[str, Any], cp: Checkpoint, proj: ProjectHandle
+    ) -> DecisionRequest:
+        lines = []
+        if cp.branch:
+            lines.append(f"Branch: {cp.branch} (worktree {cp.worktree})")
+        changed = cp.last_results.get("__integration__", {}).get("changed_files", [])
+        if changed:
+            lines.append("Changed files: " + ", ".join(changed[:30]))
+        passed = [v for v in cp.verification if v.get("exit_code") == 0]
+        failed = [v for v in cp.verification if v.get("exit_code") != 0]
+        lines.append(
+            f"Deterministic verification: {len(passed)} passed, {len(failed)} failed"
+            + (" — NO VERIFICATION COMMANDS CONFIGURED (unverified)" if cp.unverified else "")
+        )
+        for name, r in cp.last_results.items():
+            if not name.startswith("__"):
+                lines.append(f"{name}: {r.get('status')} — {r.get('summary', '')[:200]}")
+        return self.decisions.create(
+            project=proj.id,
+            kind="approval",
+            run_id=run["id"],
+            task_id=run.get("task_id"),
+            question=f"Approve the result of {run['id']} "
+            f"({run.get('task_id') or run['workflow']})?",
+            context="\n".join(lines),
+            options=[
+                DecisionOption(
+                    id="approve",
+                    label="Approve and mark the task done",
+                    consequences="Task becomes done; the branch is left for you "
+                    "to merge (Project OS never merges).",
+                ),
+                DecisionOption(
+                    id="reject",
+                    label="Reject",
+                    outcome="reject",
+                    consequences="Run ends blocked; worktree kept for inspection.",
+                ),
+            ],
+            recommendation="approve" if not cp.unverified else None,
+            risk="medium",
+            scope=f"run:{run['id']}:approval",
+            ttl_hours=self.app.workspace.telegram.decision_ttl_hours,
+        )
+
+    # ------------------------------------------------------------------ terminal
+    def _terminal(
+        self, run_id: str, cp: Checkpoint, sdef: StateDef, proj: ProjectHandle, wf: WorkflowDef
+    ) -> RunStatus:
+        result = sdef.result or "completed"
+        run = self.store.get_run(run_id)
+        if result == "completed" and run.get("task_id") and not wf.completes_task:
+            self._set_task(proj, run["task_id"], TaskStatus.READY, force=True)
+            self._update_summary(run, cp, proj, "planning completed")
+        elif result == "completed" and run.get("task_id"):
+            self._write_verification(run, cp, proj)
+            self._set_task(proj, run["task_id"], TaskStatus.DONE)
+            self._update_summary(run, cp, proj, "completed")
+            self._emit("task.completed", run, f"{run['task_id']} done")
+        status = {
+            "completed": RunStatus.COMPLETED,
+            "blocked": RunStatus.BLOCKED,
+            "failed": RunStatus.FAILED,
+            "cancelled": RunStatus.CANCELLED,
+        }[result]
+        return self._finish(
+            run_id,
+            status,
+            None if status == RunStatus.COMPLETED else "workflow reached terminal state " + result,
+            cp,
+        )
+
+    def _block(self, run_id: str, cp: Checkpoint, wf: WorkflowDef, reason: str) -> RunStatus:
+        cp.in_flight = None
+        self.store.add_transition(run_id, cp.state, "blocked", "blocked")
+        return self._finish(run_id, RunStatus.BLOCKED, reason, cp)
+
+    def _finish(
+        self, run_id: str, status: RunStatus, error: str | None, cp: Checkpoint | None = None
+    ) -> RunStatus:
+        run = self.store.get_run(run_id)
+        cp = cp or Checkpoint.model_validate_json(run["checkpoint"])
+        self.store.update_run(
+            run_id,
+            status=status,
+            checkpoint=cp,
+            error=error,
+            pause_requested=False,
+            cancel_requested=False,
+        )
+        self.decisions.cancel_for_run(run_id)
+        try:
+            proj = self.app.project(run["project"])
+        except (ConfigError, NotFoundError):
+            proj = None
+        if proj and run.get("task_id") and status != RunStatus.COMPLETED:
+            target = TaskStatus.READY if status == RunStatus.CANCELLED else TaskStatus.BLOCKED
+            with contextlib.suppress(Exception):
+                TaskManager(proj).transition(run["task_id"], target, force=True)
+            with contextlib.suppress(Exception):
+                self._update_summary(run, cp, proj, f"{status.value}: {error or ''}")
+        event = {
+            RunStatus.COMPLETED: "run.completed",
+            RunStatus.CANCELLED: "run.cancelled",
+            RunStatus.BLOCKED: "run.blocked",
+            RunStatus.FAILED: "run.failed",
+        }.get(status)
+        if event:
+            self._emit(
+                event,
+                self.store.get_run(run_id),
+                f"{run_id} {status.value}" + (f": {error}" if error else ""),
+            )
+        return status
+
+    # ------------------------------------------------------------------ agent states
+    async def _ensure_worktree(
+        self, run: dict[str, Any], proj: ProjectHandle, pe: PolicyEngine, cp: Checkpoint
+    ) -> Path:
+        if cp.worktree:
+            wt = Path(cp.worktree)
+            if not wt.exists():
+                raise GitError(f"worktree {wt} disappeared; cannot continue safely")
+            return wt
+        if not pe.execution.isolate_worktree:
+            if git.is_repo(proj.root) and git.status(proj.root).dirty:
+                raise PolicyViolation(
+                    "worktree isolation is disabled and the working tree has "
+                    "uncommitted changes; refusing to let an agent modify it"
+                )
+            return proj.root
+        if not git.is_repo(proj.root):
+            raise GitError(f"{proj.root} is not a git repository; isolated runs need git")
+        base = proj.config.git.base_branch or git.discover_base_branch(proj.root) or "HEAD"
+        title = run["objective"] or run["id"]
+        ttype = "feature"
+        if run.get("task_id"):
+            task = TaskManager(proj).load(run["task_id"])
+            title, ttype = task.meta.title, task.meta.type
+        branch = git.branch_name(run.get("task_id") or run["id"], title, ttype)
+        if git.branch_exists(proj.root, branch):
+            branch = f"{branch}-{run['id'].lower()}"
+        wt = self.app.paths.worktrees_dir / proj.id / run["id"]
+        cp.base_commit = git.create_worktree(proj.root, wt, branch, base)
+        cp.worktree, cp.branch = str(wt), branch
+        if run.get("task_id"):
+            with contextlib.suppress(Exception):
+                tm = TaskManager(proj)
+                task = tm.load(run["task_id"])
+                task.meta.branch = branch
+                tm.save(task)
+        self.store.update_run(run["id"], checkpoint=cp)
+        return Path(wt)
+
+    async def _agent_state(
+        self,
+        run: dict[str, Any],
+        proj: ProjectHandle,
+        pe: PolicyEngine,
+        wf: WorkflowDef,
+        cp: Checkpoint,
+        name: str,
+        sdef: StateDef,
+        cancel: asyncio.Event,
+    ) -> tuple[str, str]:
+        role = sdef.role or "developer"
+        assignment = effective_agent(self.app.workspace, proj.config, role)
+        adapter = get_adapter(assignment.provider)
+        if sdef.access == "write" or (wf.requires_worktree and cp.worktree):
+            cwd = await self._ensure_worktree(run, proj, pe, cp)
+        else:
+            cwd = proj.root
+        task = TaskManager(proj).load(run["task_id"]) if run.get("task_id") else None
+        extra = self._extra_inputs(cp, role, cwd)
+        built = ContextBuilder(self.app.workspace_root, proj).build(
+            role=role,
+            template=sdef.prompt,
+            task=task,
+            objective=run["objective"],
+            run_id=run["id"],
+            extra=extra,
+            access=sdef.access,
+        )
+        cp.agent_calls += 1
+        key = f"{cp.agent_calls:02d}-{name}"
+        rdir = self.run_dir(run["id"])
+        (rdir / f"{key}.prompt.md").write_text(built.prompt, encoding="utf-8")
+        inv = self.store.start_invocation(
+            run_id=run["id"],
+            project=proj.id,
+            state=name,
+            role=role,
+            provider=assignment.provider,
+            context_manifest=built.manifest(),
+            stdout_path=str(rdir / f"{key}.stdout.log"),
+            stderr_path=str(rdir / f"{key}.stderr.log"),
+        )
+        self.store.update_run(run["id"], checkpoint=cp)
+        if self.app.workspace.telegram.notifications.agent_started:
+            self._emit("agent.started", run, f"{role} ({assignment.provider}) started", role=role)
+
+        def on_start(pid: int) -> None:
+            (rdir / "active.pid").write_text(str(pid), encoding="utf-8")
+
+        req = AgentRequest(
+            role=role,
+            prompt=built.prompt,
+            cwd=cwd,
+            access=sdef.access,
+            run_dir=rdir,
+            timeout=pe.execution.timeout_seconds,
+            model=assignment.model,
+            schema=result_json_schema(),
+            invocation_key=key,
+            on_start=on_start,
+            allowed_commands=proj.config.verification.all_commands(),
+            max_output_bytes=pe.execution.max_output_bytes,
+            options={
+                **assignment.options,
+                "project_root": str(proj.root),
+                "call_index": cp.state_visits.get(name, 1) - 1,
+                "scenario_key": name,
+            },
+        )
+        before = self._fingerprint(cwd, cp) if sdef.access == "write" else {}
+        resp = await adapter.invoke(req, cancel)
+        (rdir / "active.pid").unlink(missing_ok=True)
+        result = resp.result
+        self.store.finish_invocation(
+            inv,
+            status=result.status.value,
+            exit_code=resp.exit_code,
+            session_id=resp.session_id,
+            cost_usd=resp.cost_usd,
+            usage=resp.usage,
+            error=resp.error,
+        )
+        if result.status == ResultStatus.INTERRUPTED or cancel.is_set():
+            return "__cancelled__", "cancelled"
+        if result.status in HARNESS_PAUSE:
+            if result.status == ResultStatus.AUTHENTICATION_REQUIRED:
+                self._emit(
+                    "authentication.required",
+                    run,
+                    f"{assignment.provider}: {result.summary}",
+                    provider=assignment.provider,
+                )
+            cp.state_visits[name] -= 1
+            return (
+                "__paused__",
+                f"{result.status.value}: {result.summary} — fix, then `pos resume {run['id']}`",
+            )
+        self._emit(
+            "agent.completed"
+            if result.status
+            not in (
+                ResultStatus.FAILURE,
+                ResultStatus.INVALID_OUTPUT,
+                ResultStatus.TIMEOUT,
+                ResultStatus.UNSUPPORTED,
+            )
+            else "agent.failed",
+            run,
+            f"{role}: {result.status.value} — {result.summary[:200]}",
+            role=role,
+        )
+        cp.last_results[name] = result.model_dump(mode="json", exclude={"details"}) | {
+            "provider": assignment.provider
+        }
+
+        if sdef.access == "write" and cwd != proj.root and cp.base_commit:
+            changed = git.changed_files(cwd, cp.base_commit)
+            after = self._fingerprint(cwd, cp)
+            touched = sorted(f for f in set(before) | set(after) if before.get(f) != after.get(f))
+            violations = pe.check_changes(role, touched, proj.config.project.management_dir)
+            cp.last_results[name]["touched_files"] = touched
+            cp.last_results[name]["changed_files"] = changed
+            if violations:
+                return "__blocked__", "policy violation: " + "; ".join(violations)
+        self._record_artifacts(run, proj, name, role, result)
+
+        if result.status == ResultStatus.DECISION_REQUIRED:
+            if not result.decision_requests:
+                return "failure", "decision_required without any decision request"
+            ids = []
+            for prop in result.decision_requests:
+                opts = [
+                    DecisionOption(
+                        id=o.id[:16] or f"o{i}",
+                        label=o.label[:300],
+                        consequences=o.consequences,
+                        tradeoffs=o.tradeoffs,
+                    )
+                    for i, o in enumerate(prop.options)
+                ]
+                opts = self._dedupe_options(opts)
+                opts.append(DecisionOption(id="stop", label="Stop the run", outcome="reject"))
+                d = self.decisions.create(
+                    project=proj.id,
+                    run_id=run["id"],
+                    task_id=run.get("task_id"),
+                    question=prop.question,
+                    context=prop.context,
+                    options=opts,
+                    recommendation=prop.recommendation,
+                    risk=prop.risk,
+                    scope=f"run:{run['id']}:state:{name}",
+                    record_as_adr=prop.category == "architecture",
+                    ttl_hours=self.app.workspace.telegram.decision_ttl_hours,
+                )
+                ids.append(d.id)
+            cp.pending_decision_id = ",".join(ids)
+            return "decision_required", result.summary
+        if result.status in (
+            ResultStatus.INVALID_OUTPUT,
+            ResultStatus.TIMEOUT,
+            ResultStatus.UNSUPPORTED,
+        ):
+            return "failure", result.summary
+        return result.status.value, result.summary
+
+    @staticmethod
+    def _dedupe_options(opts: list[DecisionOption]) -> list[DecisionOption]:
+        seen: set[str] = set()
+        out = []
+        for i, o in enumerate(opts):
+            oid = o.id if o.id not in seen and o.id != "stop" else f"o{i + 1}"
+            seen.add(oid)
+            out.append(o.model_copy(update={"id": oid}))
+        return out
+
+    @staticmethod
+    def _fingerprint(cwd: Path, cp: Checkpoint) -> dict[str, str]:
+        """Content hashes of files changed relative to the run's base commit."""
+        if not cp.base_commit or not cp.worktree:
+            return {}
+        out = {}
+        for rel in git.changed_files(cwd, cp.base_commit):
+            p = cwd / rel
+            try:
+                out[rel] = (
+                    hashlib.sha256(p.read_bytes()).hexdigest()
+                    if p.is_file() and not p.is_symlink()
+                    else "<non-file>"
+                )
+            except OSError:
+                out[rel] = "<unreadable>"
+        return out
+
+    def _extra_inputs(self, cp: Checkpoint, role: str, cwd: Path) -> dict[str, Any]:
+        extra: dict[str, Any] = {
+            "previous_results": {
+                k: v for k, v in cp.last_results.items() if not k.startswith("__")
+            },
+            "decisions": [d for d in cp.decisions if d.get("kind") == "decision"],
+        }
+        failures = [v for v in cp.verification[-10:] if v.get("exit_code") != 0]
+        if role == "developer":
+            extra["verification_failures"] = failures[-3:]
+            review = next(
+                (
+                    v
+                    for k, v in reversed(cp.last_results.items())
+                    if v.get("status") == "review_rejected"
+                ),
+                None,
+            )
+            extra["review_findings"] = review.get("findings", []) if review else []
+        if role == "reviewer":
+            if cp.base_commit and cp.worktree:
+                extra["diff"] = redact(git.diff(Path(cp.worktree), cp.base_commit))
+            extra["verification_results"] = cp.verification[-10:]
+        return extra
+
+    def _record_artifacts(
+        self, run: dict[str, Any], proj: ProjectHandle, name: str, role: str, result: AgentResult
+    ) -> None:
+        if not run.get("task_id"):
+            if result.details:
+                path = self.run_dir(run["id"]) / f"{name}.details.md"
+                path.write_text(result.details, encoding="utf-8")
+            return
+        tm = TaskManager(proj)
+        tdir = tm.task_dir(run["task_id"])
+        stamp = f"<!-- {run['id']} · {name} · {role} · {_now()} -->"
+        if role in ("manager", "architect") and result.status in (
+            ResultStatus.SUCCESS,
+            ResultStatus.DECISION_REQUIRED,
+        ):
+            plan = tdir / "plan.md"
+            prev = (
+                plan.read_text(encoding="utf-8")
+                if plan.exists()
+                else f"# Plan — {run['task_id']}\n"
+            )
+            heading = (
+                "Task refinement (manager)"
+                if role == "manager"
+                else "Implementation plan (architect)"
+            )
+            body = result.details or result.summary
+            atomic_write(plan, f"{prev.rstrip()}\n\n## {heading}\n\n{stamp}\n\n{body}\n")
+            if role == "architect" and result.status == ResultStatus.SUCCESS:
+                with contextlib.suppress(Exception):
+                    tm.update_section(
+                        run["task_id"],
+                        "Implementation Plan",
+                        f"See [plan.md](plan.md). Summary: {result.summary}",
+                    )
+        elif role == "reviewer":
+            rev = tdir / "review.md"
+            prev = (
+                rev.read_text(encoding="utf-8")
+                if rev.exists()
+                else f"# Reviews — {run['task_id']}\n"
+            )
+            findings = (
+                "\n".join(
+                    f"- [{f.severity}] {f.summary}" + (f" (`{f.file}`)" if f.file else "")
+                    for f in result.findings
+                )
+                or "- none"
+            )
+            crit = (
+                "\n".join(
+                    f"- {'PASS' if v.passed else 'FAIL'}: {v.criterion} — {v.evidence}"
+                    for v in result.verification
+                )
+                or "- not reported"
+            )
+            atomic_write(
+                rev,
+                f"{prev.rstrip()}\n\n## {result.status.value}\n\n{stamp}\n\n"
+                f"{result.summary}\n\n### Findings\n\n{findings}\n\n"
+                f"### Acceptance criteria\n\n{crit}\n",
+            )
+
+    # ------------------------------------------------------------------ other states
+    async def _deterministic_state(
+        self,
+        run: dict[str, Any],
+        proj: ProjectHandle,
+        cp: Checkpoint,
+        name: str,
+        sdef: StateDef,
+        cancel: asyncio.Event,
+    ) -> tuple[str, str]:
+        v = proj.config.verification
+        groups = {
+            "lint": v.lint_commands,
+            "typecheck": v.typecheck_commands,
+            "test": v.test_commands,
+        }
+        commands = [c for g in sdef.commands_from for c in groups[g]]
+        if not commands:
+            cp.unverified = True
+            cp.verification.append(
+                {"state": name, "command": "(none configured)", "exit_code": None, "at": _now()}
+            )
+            return "skipped", "no verification commands configured (unverified)"
+        cwd = Path(cp.worktree) if cp.worktree else proj.root
+        rdir = self.run_dir(run["id"])
+        failed = []
+        for i, argv in enumerate(commands):
+            key = f"{name}-{cp.state_visits.get(name, 1)}-{i}"
+            res = await run_process(
+                argv,
+                cwd=cwd,
+                timeout=v.command_timeout_seconds,
+                env=scrubbed_env(),
+                stdout_path=rdir / f"{key}.stdout.log",
+                stderr_path=rdir / f"{key}.stderr.log",
+                cancel_event=cancel,
+            )
+            if res.cancelled:
+                return "__cancelled__", "cancelled"
+            tail = redact((res.stdout + res.stderr)[-2000:])
+            entry = {
+                "state": name,
+                "command": " ".join(argv),
+                "argv": argv,
+                "exit_code": res.exit_code if res.started else 127,
+                "timed_out": res.timed_out,
+                "duration": round(res.duration, 2),
+                "output_tail": tail,
+                "at": _now(),
+                "error": res.error,
+            }
+            cp.verification.append(entry)
+            if entry["exit_code"] != 0 or res.timed_out:
+                failed.append(entry)
+        if failed:
+            fp = hashlib.sha256(
+                json.dumps([(f["command"], str(f["output_tail"])[-500:]) for f in failed]).encode()
+            ).hexdigest()[:16]
+            cp.failure_fingerprints[fp] = cp.failure_fingerprints.get(fp, 0) + 1
+            self._emit("test.failed", run, f"{len(failed)} verification command(s) failed")
+            limit = effective_execution(self.app.workspace, proj.config).max_identical_failures
+            if cp.failure_fingerprints[fp] > limit:
+                return "__blocked__", (
+                    f"identical verification failure repeated {cp.failure_fingerprints[fp]} times"
+                )
+            return "failure", f"{len(failed)} verification command(s) failed"
+        cp.unverified = False
+        self._emit("test.passed", run, f"{len(commands)} verification command(s) passed")
+        return "success", "verification passed"
+
+    def _policy_state(
+        self, run: dict[str, Any], proj: ProjectHandle, pe: PolicyEngine, cp: Checkpoint, name: str
+    ) -> tuple[str, str]:
+        plan_state = next(
+            (
+                k
+                for k, v in reversed(cp.last_results.items())
+                if v.get("provider") is not None and k != name
+            ),
+            None,
+        )
+        plan = AgentResult.model_validate(cp.last_results[plan_state]) if plan_state else None
+        decision = pe.evaluate_plan(plan)
+        self.store.audit(
+            actor="policy-engine",
+            channel="engine",
+            action="policy.evaluate",
+            target=run["id"],
+            allowed=decision.outcome == "approved",
+            detail={"reasons": decision.reasons},
+        )
+        if decision.outcome == "decision_required":
+            d = self.decisions.create(
+                project=proj.id,
+                run_id=run["id"],
+                task_id=run.get("task_id"),
+                question="Authorize implementation of the proposed plan?",
+                context="Policy requires human authorization:\n- " + "\n- ".join(decision.reasons),
+                options=[
+                    DecisionOption(id="approve", label="Authorize implementation"),
+                    DecisionOption(id="reject", label="Stop the run", outcome="reject"),
+                ],
+                recommendation=None,
+                scope=f"run:{run['id']}:state:{name}",
+                ttl_hours=self.app.workspace.telegram.decision_ttl_hours,
+            )
+            cp.pending_decision_id = d.id
+        return decision.outcome, "; ".join(decision.reasons)
+
+    def _action_state(
+        self,
+        run: dict[str, Any],
+        proj: ProjectHandle,
+        pe: PolicyEngine,
+        cp: Checkpoint,
+        sdef: StateDef,
+    ) -> tuple[str, str]:
+        if sdef.action == "write_report":
+            details = ""
+            for name in reversed(list(cp.last_results)):
+                p = self.app.paths.runs_dir / run["id"] / f"{name}.details.md"
+                if p.exists():
+                    details = p.read_text(encoding="utf-8")
+                    break
+            last = next(
+                (v for k, v in reversed(cp.last_results.items()) if not k.startswith("__")), {}
+            )
+            report = (
+                f"# {run['workflow']} report — {run['id']}\n\n> Generated by Project OS "
+                f"from agent output ({last.get('provider', '?')}). Agent statements are "
+                f"unverified unless marked as verified facts.\n\n**Summary:** "
+                f"{last.get('summary', '')}\n\n{details}\n"
+            )
+            if run.get("task_id"):
+                tm = TaskManager(proj)
+                plan = tm.task_dir(run["task_id"]) / "plan.md"
+                if plan.exists() and not details:
+                    report += "\n" + plan.read_text(encoding="utf-8")
+                tm.write_artifact(run["task_id"], "handoff.md", report)
+            else:
+                name = {"onboarding": "Onboarding-Agent-Draft.md"}.get(
+                    run["workflow"], f"{run['workflow']}-{run['id']}.md"
+                )
+                atomic_write(proj.mgmt / "Reports" / name, report)
+            return "success", "report written"
+        # prepare_integration
+        info: dict[str, Any] = {}
+        if cp.worktree and cp.base_commit:
+            wt = Path(cp.worktree)
+            info["changed_files"] = git.changed_files(wt, cp.base_commit)
+            if pe.can_commit() and info["changed_files"]:
+                sha = git.commit_all(
+                    wt,
+                    f"{run.get('task_id') or run['id']}: "
+                    f"{run['objective'][:60]}\n\nPrepared by Project OS run "
+                    f"{run['id']}.",
+                )
+                info["commit"] = sha
+                self.store.audit(
+                    actor="engine",
+                    channel="engine",
+                    action="git.commit",
+                    target=cp.branch,
+                    allowed=True,
+                    detail={"sha": sha},
+                )
+        cp.last_results["__integration__"] = info
+        if run.get("task_id"):
+            self._write_verification(run, cp, proj)
+            handoff = (
+                f"# Handoff — {run['task_id']}\n\nRun: {run['id']}\n\nBranch: "
+                f"`{cp.branch}`\n\nWorktree: `{cp.worktree}`\n\nChanged files:\n"
+                + "\n".join(f"- `{f}`" for f in info.get("changed_files", []))
+                + (
+                    f"\n\nLocal commit: `{info['commit']}`"
+                    if info.get("commit")
+                    else "\n\nChanges are uncommitted in the worktree (allow_local_commits is "
+                    "false)."
+                )
+                + "\n\nMerging is a human action. Project OS never pushes or merges.\n"
+            )
+            TaskManager(proj).write_artifact(run["task_id"], "handoff.md", handoff)
+        return "success", "integration prepared"
+
+    def _write_verification(self, run: dict[str, Any], cp: Checkpoint, proj: ProjectHandle) -> None:
+        tm = TaskManager(proj)
+        task: Task = tm.load(run["task_id"])
+        rows = (
+            "\n".join(
+                f"| {v.get('state')} | `{v.get('command')}` | {v.get('exit_code')} "
+                f"| {v.get('at')} |"
+                for v in cp.verification
+            )
+            or "| — | — | — | — |"
+        )
+        agent_checks = []
+        for name, r in cp.last_results.items():
+            for item in r.get("verification", []) or []:
+                agent_checks.append(
+                    f"- [{'x' if item.get('passed') else ' '}] "
+                    f"{item.get('criterion')} — {item.get('evidence', '')} "
+                    f"_(reported by {name}, not independently verified)_"
+                )
+        approvals = [d for d in cp.decisions if d.get("kind") == "approval"]
+        criteria = "\n".join(f"- {c}" for c in task.acceptance_criteria()) or "- none listed"
+        status = (
+            "UNVERIFIED — no deterministic verification commands are configured"
+            if cp.unverified
+            else "Deterministic verification recorded below"
+        )
+        content = (
+            f"---\ntask: {task.id}\nrun: {run['id']}\ngenerated_at: {_now()}\n---\n\n"
+            f"# Verification Evidence — {task.id}\n\n**Status:** {status}\n\n"
+            f"## Acceptance criteria\n\n{criteria}\n\n"
+            f"## Deterministic verification (executed by Project OS)\n\n"
+            f"| State | Command | Exit code | At |\n|---|---|---|---|\n{rows}\n\n"
+            f"## Agent-reported checks\n\n" + ("\n".join(agent_checks) or "- none") + "\n\n"
+            "## Human approval\n\n"
+            + (
+                "\n".join(f"- {a['id']}: {a['option']} by {a['by']}" for a in approvals)
+                or "- pending"
+            )
+            + "\n"
+        )
+        tm.write_artifact(task.id, "verification.md", content)
+
+    def _update_summary(
+        self, run: dict[str, Any], cp: Checkpoint, proj: ProjectHandle, outcome: str
+    ) -> None:
+        lines = [f"Run `{run['id']}` ({run['workflow']}) — **{outcome}** at {_now()}.", ""]
+        for name, r in cp.last_results.items():
+            if not name.startswith("__"):
+                lines.append(
+                    f"- {name} ({r.get('provider')}): {r.get('status')} — "
+                    f"{(r.get('summary') or '')[:300]}"
+                )
+        if cp.branch:
+            lines.append(f"- Branch: `{cp.branch}`")
+        lines.append(
+            f"- Agent calls: {cp.agent_calls}; repair iterations: "
+            f"{cp.repair_iterations}; review rejections: {cp.review_iterations}"
+        )
+        TaskManager(proj).update_section(run["task_id"], "Execution Summary", "\n".join(lines))
+
+    # ================================================================== recovery
+    def recover(self, auto_resume: bool = True) -> list[tuple[str, str]]:
+        """Reconcile runs whose executor died. Returns (run_id, action) pairs."""
+        actions: list[tuple[str, str]] = []
+        now = datetime.now(UTC)
+        for run in self.store.list_runs(
+            statuses=[RunStatus.RUNNING.value, RunStatus.PAUSING.value, RunStatus.CANCELLING.value],
+            limit=1000,
+        ):
+            exp = run.get("lease_expires")
+            if exp and datetime.fromisoformat(exp) > now:
+                continue  # a live executor still holds the lease
+            rid = run["id"]
+            pid_file = self.app.paths.runs_dir / rid / "active.pid"
+            if pid_file.exists():
+                with contextlib.suppress(ValueError, OSError):
+                    pid = int(pid_file.read_text())
+                    if _pid_alive(pid):
+                        with contextlib.suppress(ProcessLookupError, PermissionError):
+                            os.killpg(pid, signal.SIGKILL)
+                        actions.append((rid, f"killed orphaned process group {pid}"))
+                pid_file.unlink(missing_ok=True)
+            cp = Checkpoint.model_validate_json(run["checkpoint"])
+            if run["status"] == RunStatus.CANCELLING.value:
+                self._finish(rid, RunStatus.CANCELLED, "cancelled (recovered after restart)", cp)
+                actions.append((rid, "cancelled"))
+                continue
+            if run["status"] == RunStatus.PAUSING.value:
+                self.store.update_run(rid, status=RunStatus.PAUSED, pause_requested=False)
+                actions.append((rid, "paused"))
+                continue
+            safe = True
+            if cp.in_flight:
+                try:
+                    proj = self.app.project(run["project"])
+                    wf = load_workflow(run["workflow"], proj, self.app.workspace_root)
+                    sdef = wf.states[cp.in_flight]
+                    safe = sdef.type in WRITE_SAFE_RECOVERY or (
+                        sdef.type == "agent" and sdef.access == "read"
+                    )
+                except Exception:
+                    safe = False
+            detail = ""
+            if cp.worktree and Path(cp.worktree).exists():
+                with contextlib.suppress(GitError):
+                    st = git.status(Path(cp.worktree))
+                    detail = f"; worktree has {len(st.entries)} changed path(s)"
+            if safe and auto_resume:
+                if cp.in_flight:
+                    cp.state = cp.in_flight
+                    cp.state_visits[cp.state] = max(0, cp.state_visits.get(cp.state, 1) - 1)
+                cp.in_flight = None
+                self.store.update_run(
+                    rid,
+                    status=RunStatus.QUEUED,
+                    checkpoint=cp,
+                    error="requeued after interruption" + detail,
+                )
+                actions.append((rid, "requeued (interrupted state had no side effects)"))
+            else:
+                if cp.in_flight:
+                    cp.state = cp.in_flight
+                    cp.state_visits[cp.state] = max(0, cp.state_visits.get(cp.state, 1) - 1)
+                self.store.update_run(
+                    rid,
+                    status=RunStatus.INTERRUPTED,
+                    checkpoint=cp,
+                    error=f"interrupted during '{cp.in_flight}', which may "
+                    f"have side effects{detail}; inspect, then `pos resume "
+                    f"{rid}` to re-run that state or `pos cancel {rid}`",
+                )
+                self._emit(
+                    "run.interrupted",
+                    self.store.get_run(rid),
+                    f"{rid} interrupted; human intervention required",
+                )
+                actions.append((rid, "interrupted (needs human intervention)"))
+        return actions
+
+    # ================================================================== ask
+    async def ask(
+        self, project_id: str, role: str, question: str, cancel: asyncio.Event | None = None
+    ) -> AgentResult:
+        """Read-only consultation. Never modifies files (provider read-only mode)."""
+        proj, pe = self._ctx(project_id)
+        assignment = effective_agent(self.app.workspace, proj.config, role)
+        adapter = get_adapter(assignment.provider)
+        built = ContextBuilder(self.app.workspace_root, proj).build(
+            role=role, template="ask", objective=question, access="read"
+        )
+        key = f"ask-{uuid.uuid4().hex[:8]}"
+        rdir = self.app.paths.runs_dir / "ask"
+        inv = self.store.start_invocation(
+            run_id=None,
+            project=proj.id,
+            state=None,
+            role=role,
+            provider=assignment.provider,
+            context_manifest=built.manifest(),
+            stdout_path=str(rdir / f"{key}.stdout.log"),
+            stderr_path=str(rdir / f"{key}.stderr.log"),
+        )
+        resp = await adapter.invoke(
+            AgentRequest(
+                role=role,
+                prompt=built.prompt,
+                cwd=proj.root,
+                access="read",
+                run_dir=rdir,
+                timeout=pe.execution.timeout_seconds,
+                model=assignment.model,
+                schema=result_json_schema(),
+                invocation_key=key,
+                options={
+                    **assignment.options,
+                    "project_root": str(proj.root),
+                    "scenario_key": "ask",
+                },
+            ),
+            cancel,
+        )
+        self.store.finish_invocation(
+            inv,
+            status=resp.result.status.value,
+            exit_code=resp.exit_code,
+            session_id=resp.session_id,
+            cost_usd=resp.cost_usd,
+            usage=resp.usage,
+            error=resp.error,
+        )
+        return resp.result
