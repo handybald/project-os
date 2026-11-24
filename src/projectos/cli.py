@@ -1273,11 +1273,10 @@ def daemon_start(
     if run_service.daemon_running(a):
         fail("daemon already running", 9)
     if foreground:
-        import logging
+        from projectos.security import configure_safe_logging
 
-        logging.basicConfig(
-            level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-        )
+        configure_safe_logging()
+
         from projectos.daemon.service import Daemon
 
         asyncio.run(Daemon(a, enable_telegram=not no_telegram).run())
@@ -1509,7 +1508,12 @@ def telegram_test() -> None:
         username = asyncio.run(send())
     except Exception as exc:  # network/auth errors from Telegram
         # Telegram error texts can echo the token; never print them verbatim.
-        fail(f"telegram test failed: {type(exc).__name__} (check the token with @BotFather)")
+        hint = {
+            "Forbidden": "open the bot in Telegram and press Start, then retry",
+            "InvalidToken": "store the full token (123456:ABC...) with --store-token",
+            "BadRequest": "check that the user id is your numeric Telegram id",
+        }.get(type(exc).__name__, "check network and token")
+        fail(f"telegram test failed: {type(exc).__name__} ({hint})")
     console.print(f"sent test message via @{username} to {len(tg.allowed_user_ids)} user(s)")
 
 

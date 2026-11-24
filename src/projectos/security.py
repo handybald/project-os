@@ -6,6 +6,7 @@ patterns, but cannot guarantee that every secret is removed.
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 from pathlib import Path
@@ -68,3 +69,25 @@ class Redactor:
 
 
 redact = Redactor()
+
+_BOT_URL = re.compile(r"/bot\d+:[A-Za-z0-9_-]+")
+
+
+class RedactingFilter(logging.Filter):
+    """Redacts registered secrets and token-bearing URLs from every log record."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        record.msg = _BOT_URL.sub("/bot[REDACTED]", redact(msg))
+        record.args = None
+        return True
+
+
+def configure_safe_logging(level: int = logging.INFO) -> None:
+    """Root logging with redaction on all handlers; HTTP client URL logging silenced."""
+    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    for h in logging.getLogger().handlers:
+        h.addFilter(RedactingFilter())
+    # httpx/httpcore log full request URLs, which contain the Telegram bot token.
+    for name in ("httpx", "httpcore", "telegram.request"):
+        logging.getLogger(name).setLevel(logging.WARNING)

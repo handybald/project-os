@@ -63,3 +63,14 @@ def test_cli_errors_are_redacted() -> None:
 
     res = CliRunner().invoke(app, ["boom-test"])
     assert "AAELqSECRET" not in res.output and "[REDACTED]" in res.output
+
+
+def test_logging_filter_redacts_bot_urls(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from projectos.security import RedactingFilter
+
+    logger = logging.getLogger("t-redact")
+    caplog.handler.addFilter(RedactingFilter())
+    logger.warning("POST https://api.telegram.org/bot123456789:AAEsecretSECRETsecret_x/getMe")
+    assert "AAEsecret" not in caplog.text and "/bot[REDACTED]" in caplog.text
