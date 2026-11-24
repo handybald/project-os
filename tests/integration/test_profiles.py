@@ -109,3 +109,18 @@ def test_missing_verification_tool_blocks_without_correction_loops(ctx: Ctx) -> 
     assert go(ctx, orch, rid) == RunStatus.BLOCKED
     assert "could not start" in ctx.app.store.get_run(rid)["error"]
     assert ctx.app.store.run_checkpoint(rid).repair_iterations == 0
+
+
+def test_running_a_backlog_task_promotes_it(ctx: Ctx) -> None:
+    tm = TaskManager(ctx.project)
+    tid = tm.create(title="Rewrite README", objective="Replace the template README").id
+    assert tm.load(tid).meta.status == TaskStatus.BACKLOG
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", task_id=tid)
+    t = tm.load(tid)
+    assert t.meta.status == TaskStatus.READY and t.meta.run_id == rid
+    assert t.acceptance_criteria() == ["The objective is achieved: Replace the template README"]
+    done = tm.create(title="d")
+    tm.transition(done.id, TaskStatus.CANCELLED)
+    with pytest.raises(Exception, match="cancelled"):
+        orch.create_run("demo", "fast", task_id=done.id)

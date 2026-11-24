@@ -194,9 +194,26 @@ class Orchestrator:
         tm = TaskManager(proj)
         if task_id:
             task = tm.load(task_id)
+            if task.meta.status == TaskStatus.BACKLOG:
+                # Explicitly running a backlog task is the human's go-ahead: promote it.
+                if not task.acceptance_criteria():
+                    goal = task.sections.get("Objective") or task.meta.title
+                    tm.update_section(
+                        task_id, "Acceptance Criteria", f"- [ ] The objective is achieved: {goal}"
+                    )
+                task = tm.transition(task_id, TaskStatus.READY)
+                self.store.audit(
+                    actor=origin,
+                    channel=origin,
+                    action="task.promote",
+                    target=task_id,
+                    allowed=True,
+                    detail={"from": "backlog"},
+                )
             if task.meta.status not in (TaskStatus.READY, TaskStatus.BLOCKED):
                 raise InvalidTransitionError(
-                    f"{task_id} is {task.meta.status}; only ready or blocked tasks can be run"
+                    f"{task_id} is {task.meta.status}; only backlog, ready or blocked tasks "
+                    f"can be run"
                 )
             active = self.store.list_runs(
                 project=project_id,
