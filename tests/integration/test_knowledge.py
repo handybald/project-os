@@ -166,3 +166,19 @@ def test_scan_skips_symlinks_and_ignored(ctx: Ctx, tmp_path) -> None:  # type: i
     paths = {d.path for d in ks.scan(ctx.project)}
     assert "link.md" not in paths and "ignored.md" not in paths
     assert not any(p.startswith("node_modules") for p in paths)
+
+
+def test_build_files_and_agent_tooling_protected_logs_archived(ctx: Ctx) -> None:
+    for rel in (
+        "linux/CMakeLists.txt",
+        ".agent/workflows/run.md",
+        "build_log.txt",
+        "logs/test_run.txt",
+    ):
+        p = ctx.repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x\n")
+    c = classes(ks.scan(ctx.project))
+    assert c["linux/CMakeLists.txt"] == "protected"
+    assert c[".agent/workflows/run.md"] == "protected"
+    assert c["build_log.txt"] == "archive" and c["logs/test_run.txt"] == "archive"

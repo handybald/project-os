@@ -99,3 +99,13 @@ def test_standard_uses_reviewer(ctx: Ctx) -> None:
         "developer",
         "reviewer",
     ]
+
+
+def test_missing_verification_tool_blocks_without_correction_loops(ctx: Ctx) -> None:
+    ctx.configure(test_commands=[["definitely-missing-tool-xyz", "test"]])
+    ctx.scenario({"implementation": [dev(GOOD)]})
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Add greet()")
+    assert go(ctx, orch, rid) == RunStatus.BLOCKED
+    assert "could not start" in ctx.app.store.get_run(rid)["error"]
+    assert ctx.app.store.run_checkpoint(rid).repair_iterations == 0

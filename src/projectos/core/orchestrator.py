@@ -1139,6 +1139,12 @@ class Orchestrator:
             )
             if res.cancelled:
                 return "__cancelled__", "cancelled"
+            if not res.started:
+                # Environment problem, not a code defect: don't spend correction loops on it.
+                return "__blocked__", (
+                    f"verification command {argv[0]!r} could not start ({res.error}); install "
+                    f"it or fix verification commands in .projectos/config.yaml"
+                )
             tail = redact((res.stdout + res.stderr)[-2000:])
             entry = {
                 "state": name,

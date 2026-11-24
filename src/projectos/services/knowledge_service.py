@@ -97,8 +97,26 @@ PROTECTED_NAMES = [
     ".cursorrules",
     "PRIVACY*",
     "TERMS*",
+    "CMakeLists.txt",
+    "requirements*.txt",
+    "constraints*.txt",
+    "robots.txt",
 ]
-PROTECTED_PATHS = [".github/*", ".gitlab/*", "fastlane/*", "*/fastlane/*", "**/metadata/*"]
+PROTECTED_PATHS = [
+    ".github/*",
+    ".gitlab/*",
+    "fastlane/*",
+    "*/fastlane/*",
+    "*/metadata/*",
+    ".agent/*",
+    ".agents/*",
+    ".claude/*",
+    ".cursor/*",
+    ".windsurf/*",
+    ".gemini/*",
+    ".codex/*",
+]
+LOG_RE = re.compile(r"(?i)(^|[_.-])(log|logs|logcat|trace|output)([_.-]|$)")
 CODE_EXT = {
     ".dart",
     ".py",
@@ -305,6 +323,8 @@ def classify_deterministic(d: DocFile) -> None:
         d.reason = "possible secret detected; never copied to the workspace automatically"
     elif d.modified:
         d.classification, d.reason = "manual_review", "has uncommitted changes"
+    elif d.path.startswith("logs/") or "/logs/" in d.path or LOG_RE.search(stem):
+        d.classification, d.reason = "archive", "log/tool output, not documentation"
     elif d.duplicate_of:
         d.classification, d.reason = "archive", f"exact duplicate of {d.duplicate_of}"
     elif AI_SESSION_RE.search(stem):

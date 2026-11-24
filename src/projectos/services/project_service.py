@@ -226,6 +226,7 @@ def discover(root: Path, mgmt_dir: str = "management") -> Discovery:
     _python(root, d)
     _node(root, d)
     _make(root, d)
+    _dart(root, d)
     if "Cargo.toml" in d.manifests:
         d.candidate_commands.append(("test", ["cargo", "test"], "Cargo.toml present (convention)"))
     if "go.mod" in d.manifests:
@@ -334,6 +335,27 @@ def _node(root: Path, d: Discovery) -> None:
                     [pm, "run", script],
                     f"package.json script {script!r}: {data['scripts'][script]}",
                 )
+            )
+
+
+def _dart(root: Path, d: Discovery) -> None:
+    ps = root / "pubspec.yaml"
+    if not ps.exists():
+        return
+    text = ps.read_text(encoding="utf-8", errors="replace")
+    tool = "flutter" if re.search(r"^\s+sdk:\s*flutter", text, re.MULTILINE) else "dart"
+    if tool == "flutter":
+        d.frameworks.append("flutter")
+    d.candidate_commands.append(("lint", [tool, "analyze"], "pubspec.yaml (convention)"))
+    if (root / "test").is_dir():
+        d.candidate_commands.append(("test", [tool, "test"], "pubspec.yaml + test/ directory"))
+    for wf in sorted((root / ".github" / "workflows").glob("*.y*ml")):
+        for m in re.finditer(
+            r"run:\s*((?:flutter|dart) (?:test|analyze)[^\n]*)",
+            wf.read_text(encoding="utf-8", errors="replace"),
+        ):
+            d.candidate_commands.append(
+                ("ci", m.group(1).strip().split(), f"CI step in {wf.relative_to(root)}")
             )
 
 
