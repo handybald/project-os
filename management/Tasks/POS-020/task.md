@@ -4,13 +4,13 @@ id: POS-020
 title: Live validation of the Telegram bot
 project: project-os
 type: feature
-status: ready
+status: blocked
 priority: high
 risk: medium
 assigned_role: developer
 dependencies: []
 created_at: '2026-11-24T20:29:51Z'
-updated_at: '2026-11-24T20:29:51Z'
+updated_at: '2026-11-24T21:47:42Z'
 branch: null
 run_id: null
 milestone: M9
@@ -39,6 +39,8 @@ Live validation of the Telegram bot
 _To be produced during planning._
 
 # Risks and Constraints
+
+Bot polling verified under the daemon (getMe OK). Blocked: the configured allowed id is the bot's own id and the token secret appeared in a session log; owner must revoke the token, store the new one and set their personal numeric id.
 
 # Verification
 

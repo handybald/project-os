@@ -8,10 +8,9 @@ deterministic mock), pauses for human decisions, and records verification eviden
 anything is called "done". You interact through the `pos` CLI, a central Obsidian vault, and
 optionally a Telegram bot.
 
-> **Status: 0.1.0, pre-release.** See [Known Limitations](docs/KnownLimitations.md) for exactly
-> what is and is not verified. Real provider adapters are implemented against the installed
-> CLIs' `--help` output and tested with fake executables. They have **not** been exercised
-> against live models in the automated suite (see `pos providers smoke`).
+> **Status: 0.1.0, in use.** Real provider calls verified on 2026-11-24 (Claude Code 2.1, Codex
+> 0.163, Antigravity 1.5 smoke tests; a full Claude-manager → Codex-developer run). The automated
+> suite still uses the mock provider. See [Known Limitations](docs/KnownLimitations.md).
 
 ## What works today
 
@@ -24,10 +23,12 @@ optionally a Telegram bot.
 | Workflow engine (YAML workflows, gates, repair/review loops, limits, pause/resume/cancel, recovery) | implemented, tested with the mock provider |
 | Git worktree isolation, protected-path enforcement, optional local commits | implemented, tested |
 | Context builder (L0–L4, manifests with hashes) and role prompts | implemented, tested |
-| Provider adapters: mock / codex / claude / antigravity | mock tested end to end; real adapters tested with fake CLIs only |
+| Provider adapters: mock / codex / claude / antigravity | mock tested end to end; all three real CLIs smoke-tested live; claude+codex full run verified |
+| Workflow profiles: fast (default) / standard / strict | implemented, tested; fast verified live |
+| Knowledge consolidation (`pos knowledge`) | implemented, tested; applied to a real repository |
 | Daemon (job queue, fair scheduling, project locks, Unix-socket IPC, recovery, launchd/systemd units) | implemented, tested (service install not exercised) |
 | Obsidian vault (dashboards, symlink or read-only mirror linking) | implemented, tested |
-| Telegram (allowlist, dedupe, idempotent runs, decision buttons, notifications outbox) | implemented, tested with an in-memory transport; no live bot test |
+| Telegram (allowlist, dedupe, idempotent runs, decision buttons, notifications outbox) | tested with an in-memory transport; live polling under the daemon verified; live command exchange pending |
 
 ## Install
 
@@ -77,6 +78,24 @@ pos task show DEM-001 && cat management/Tasks/DEM-001/verification.md
 
 The implementation lives on branch `feature/DEM-001-add-greeting` in an isolated worktree
 under the state directory; your working tree is never modified, stashed, or committed.
+
+## Everyday use
+
+```bash
+pos status                                   # all projects
+pos tasks walletify
+pos run walletify "Fix the X screen crash when Y"          # fast profile (default)
+pos run walletify --task WAL-004 --profile standard        # + independent reviewer
+pos runs ; pos decisions ; pos approve DEC-…               # follow up, approve
+pos sync                                     # refresh the Obsidian vault
+pos knowledge consolidate walletify          # doc-cleanup proposal (dry run)
+pos knowledge consolidate walletify --apply  # one batch approval; restorable
+```
+
+Profiles: **fast** = Manager plans → Developer implements → Project OS runs the project's
+verification commands → Manager evaluates the real diff (≤ 2 corrections) → you approve.
+**standard** adds an independent Reviewer instead of Manager evaluation. **strict** uses all
+specialist roles and a policy gate. Approved work stays on the run branch; you merge it.
 
 ## Using real agents
 

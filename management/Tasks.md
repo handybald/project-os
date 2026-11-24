@@ -5,18 +5,17 @@
 
 - [POS-018](Tasks/POS-018/task.md) — GitHub Actions CI on macOS and Linux (medium)
 
-## Blocked (2)
+## Blocked (3)
 
+- [POS-020](Tasks/POS-020/task.md) — Live validation of the Telegram bot (high)
 - [POS-028](Tasks/POS-028/task.md) — M8 pilot: onboard Finance, Walletify and Shitpost Bot (high)
 - [POS-029](Tasks/POS-029/task.md) — License and publication decision (medium)
 
-## Ready (3)
+## Ready (1)
 
-- [POS-019](Tasks/POS-019/task.md) — Live validation of Codex, Claude and Antigravity adapters (high)
-- [POS-020](Tasks/POS-020/task.md) — Live validation of the Telegram bot (high)
 - [POS-021](Tasks/POS-021/task.md) — Worktree and branch cleanup command (medium)
 
-## Backlog (10)
+## Backlog (11)
 
 - [POS-022](Tasks/POS-022/task.md) — Log retention for run directories (low)
 - [POS-023](Tasks/POS-023/task.md) — GitHub pull request preparation (opt-in) (medium)
@@ -28,8 +27,9 @@
 - [POS-031](Tasks/POS-031/task.md) — Use provider session continuation in repair loops (low)
 - [POS-032](Tasks/POS-032/task.md) — Optional Obsidian Bases/Dataview views (low)
 - [POS-033](Tasks/POS-033/task.md) — Wall-clock run deadline including gate waits (low)
+- [POS-037](Tasks/POS-037/task.md) — Install Flutter 3.44 on the Project OS host so Walletify verification runs locally (high)
 
-## Done (17)
+## Done (21)
 
 - [POS-001](Tasks/POS-001/task.md) — Product and architecture baseline (high)
 - [POS-002](Tasks/POS-002/task.md) — Installable package with pos entry point (high)
@@ -48,4 +48,8 @@
 - [POS-015](Tasks/POS-015/task.md) — Obsidian vault sync and dashboards (high)
 - [POS-016](Tasks/POS-016/task.md) — Telegram remote control core (high)
 - [POS-017](Tasks/POS-017/task.md) — End-to-end CLI demonstration flow (high)
+- [POS-019](Tasks/POS-019/task.md) — Live validation of Codex, Claude and Antigravity adapters (high)
+- [POS-034](Tasks/POS-034/task.md) — Fast/standard/strict workflow profiles (fast default) (high)
+- [POS-035](Tasks/POS-035/task.md) — Repository knowledge consolidation (pos knowledge) (high)
+- [POS-036](Tasks/POS-036/task.md) — Onboard Walletify as first real project (high)
 

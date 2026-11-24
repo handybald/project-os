@@ -668,7 +668,9 @@ def _archive_one(
     return entry
 
 
-def apply_proposal(app: App, project: ProjectHandle, pid: str | None = None) -> dict[str, Any]:
+def apply_proposal(
+    app: App, project: ProjectHandle, pid: str | None = None, keep: list[str] | None = None
+) -> dict[str, Any]:
     p = latest_proposal(app, project.id, pid)
     if p.get("status") == "applied":
         raise ValidationError(f"{p['id']} was already applied")
@@ -677,6 +679,9 @@ def apply_proposal(app: App, project: ProjectHandle, pid: str | None = None) -> 
     archived, skipped = [], []
     for f in p["files"]:
         if f["classification"] not in REMOVING:
+            continue
+        if f["path"] in (keep or []):
+            skipped.append((f["path"], "kept by the approver (--keep)"))
             continue
         if f["path"] in modified or f.get("sensitive"):
             skipped.append((f["path"], "uncommitted changes or possible secret"))

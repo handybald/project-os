@@ -2,12 +2,16 @@
 
 Verified = exercised by the automated test suite. Everything else is stated explicitly.
 
-- **Real providers not live-tested.** Codex/Claude/Antigravity adapters are built from the
-  installed CLIs' `--help` and tested with fake executables. Exact JSON output shapes of real
-  runs (especially Antigravity, marked experimental) may need adjustment. Run
-  `pos providers smoke <name> --yes` to verify on your machine.
-- **Telegram not live-tested.** The PTB transport is untested against Telegram; command handling,
-  auth, dedupe, approvals and notifications are tested with an in-memory transport.
+- **Real providers**: smoke-tested live (claude, codex, antigravity) and one full fast run
+  (claude manager + codex developer) on 2026-11-24. Antigravity has only a smoke test. The
+  automated suite uses fakes; CLI updates can change output shapes.
+- **Telegram**: polling under the daemon verified live (getMe, polling start); a live
+  command/approval exchange has not happened yet (configuration pending).
+- **Approved work is not merged or committed** unless `allow_local_commits` is enabled; changes
+  then sit uncommitted in the run worktree (path shown in the approval request).
+- **Knowledge consolidation**: agent classification quality depends on the model; protected and
+  secret-bearing files are enforced in code. Removals of tracked files are staged, never
+  committed. Archive category choice is the agent's.
 - **Service installation not exercised** (`launchctl`/`systemctl --user` calls).
 - **Isolation**: the git worktree is not a security boundary. Filesystem/network limits for agents
   depend on provider sandboxes. Protected-path enforcement detects changes after a state and

@@ -3,8 +3,11 @@ schema_version: 1
 kind: project
 template_version: 1
 framework_version: 0.1.0
-updated_at: '2026-11-24T20:29:01+00:00'
+updated_at: '2026-11-24T21:47:14+00:00'
 files:
+  .projectos/.gitignore:
+    sha256: f2becf68c9dbdb752e4a4901eb37b633aa21ce6c632b5ce6448b14db863954e7
+    generated: false
   .projectos/config.yaml:
     sha256: 83f6c838efa41b13ead10842765efb8045a82acf4cd9429a8e5eb7348c64f271
     generated: false

@@ -1118,6 +1118,9 @@ def knowledge_consolidate(
         False, "--no-agent", help="Deterministic rules only (no model call)."
     ),
     exclude: list[str] = typer.Option([], "--exclude"),
+    keep: list[str] = typer.Option(
+        [], "--keep", help="With --apply: keep this proposed file (repeatable)."
+    ),
 ) -> None:
     """Dry run: build a proposal. --apply: archive, extract knowledge, remove originals."""
     from projectos.services import knowledge_service as ks
@@ -1125,7 +1128,7 @@ def knowledge_consolidate(
     a = get_app()
     proj = a.project(project)
     if apply:
-        p = ks.apply_proposal(a, proj, proposal)
+        p = ks.apply_proposal(a, proj, proposal, keep)
         r = p["result"]
         console.print(
             f"{p['id']} applied: {len(r['removed'])} archived+removed, {len(r['skipped'])} "
