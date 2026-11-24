@@ -78,4 +78,6 @@ def get_secret(account: str, source: str, env_var: str) -> str | None:
     else:
         raise ConfigError(f"unknown secret source {source!r}")
     redact.register(value)
+    if value and ":" in value:
+        redact.register(value.split(":", 1)[1])  # libraries may echo only the secret half
     return value

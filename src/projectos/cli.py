@@ -38,6 +38,7 @@ from projectos.integrations import hooks, obsidian, secrets
 from projectos.models.run import Checkpoint, RunStatus
 from projectos.models.task import TaskStatus
 from projectos.paths import RuntimePaths
+from projectos.security import redact
 from projectos.services import project_service, run_service, templating
 from projectos.services import reporting_service as rs
 from projectos.services.workspace_service import App, init_workspace
@@ -54,7 +55,7 @@ class _Group(TyperGroup):
         try:
             return super().invoke(ctx)
         except ProjectOSError as exc:
-            err.print(f"[red]error:[/red] {escape(str(exc))}")
+            err.print(f"[red]error:[/red] {escape(redact(str(exc)))}")
             raise typer.Exit(exc.exit_code) from exc
 
 
@@ -109,7 +110,7 @@ def out_json(data: Any) -> None:
 
 
 def fail(msg: str, code: int = 1) -> None:
-    err.print(f"[red]error:[/red] {escape(msg)}")
+    err.print(f"[red]error:[/red] {escape(redact(msg))}")
     raise typer.Exit(code)
 
 
@@ -1479,6 +1480,37 @@ def telegram_status() -> None:
         f"{tg.allow_remote_approval} · remote merge: {tg.allow_remote_merge} "
         f"(merge is never automated)"
     )
+
+
+@telegram_app.command("test")
+def telegram_test() -> None:
+    """Send one test message to each allowlisted user through the real bot."""
+    from projectos.interfaces.telegram.bot import load_token
+
+    a = get_app()
+    tg = a.workspace.telegram
+    if not tg.allowed_user_ids:
+        fail("no allowed user ids configured")
+    token = load_token(a)
+
+    async def send() -> str:
+        from telegram import Bot
+
+        async with Bot(token) as bot:
+            me = await bot.get_me()
+            for uid in tg.allowed_user_ids:
+                await bot.send_message(
+                    chat_id=uid,
+                    text=f"✅ Project OS connected on {a.host_id}. Send /help for commands.",
+                )
+            return str(me.username)
+
+    try:
+        username = asyncio.run(send())
+    except Exception as exc:  # network/auth errors from Telegram
+        # Telegram error texts can echo the token; never print them verbatim.
+        fail(f"telegram test failed: {type(exc).__name__} (check the token with @BotFather)")
+    console.print(f"sent test message via @{username} to {len(tg.allowed_user_ids)} user(s)")
 
 
 @telegram_app.command("doctor")

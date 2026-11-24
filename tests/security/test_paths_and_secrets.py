@@ -46,3 +46,20 @@ def test_daemon_files_permissions(env: object) -> None:
     ipc.ensure_token(paths)
     assert paths.daemon_token.stat().st_mode & 0o777 == 0o600
     assert paths.state_dir.stat().st_mode & 0o777 == 0o700
+
+
+def test_cli_errors_are_redacted() -> None:
+    from typer.testing import CliRunner
+
+    from projectos.cli import STATE, app, fail
+    from projectos.security import redact
+
+    redact.register("AAELqSECRETSECRETSECRET123")
+    STATE.clear()
+
+    @app.command("boom-test", hidden=True)
+    def boom() -> None:
+        fail("rejected token AAELqSECRETSECRETSECRET123")
+
+    res = CliRunner().invoke(app, ["boom-test"])
+    assert "AAELqSECRET" not in res.output and "[REDACTED]" in res.output

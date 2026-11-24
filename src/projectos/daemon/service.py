@@ -27,6 +27,7 @@ from projectos.daemon import ipc
 from projectos.exceptions import DaemonError, ProjectOSError
 from projectos.models.event import Event
 from projectos.models.run import RunStatus
+from projectos.security import redact
 from projectos.services.workspace_service import App
 
 log = logging.getLogger("projectos.daemon")
@@ -99,7 +100,13 @@ class Daemon:
             )
             await self._telegram.start()
         except ProjectOSError as exc:
-            log.error("telegram disabled: %s", exc)
+            log.error("telegram disabled: %s", redact(str(exc)))
+            self._telegram = None
+        except Exception as exc:  # e.g. InvalidToken/network: never crash the daemon
+            log.error(
+                "telegram disabled: %s (details withheld; may contain the token)",
+                type(exc).__name__,
+            )
             self._telegram = None
 
     async def _loop(self) -> None:
