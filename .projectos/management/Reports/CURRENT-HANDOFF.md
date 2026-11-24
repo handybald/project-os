@@ -40,3 +40,4 @@ updated_at: 2026-11-24
 
 Commit Walletify's management layer and cleanup, install Flutter, then start real Walletify work:
 `pos run walletify --task WAL-004` (README rewrite, low risk) as the first real task.
+- Walletify local verification needs `lib/firebase_options.dart` (gitignored; CI writes a dummy) — without it `flutter analyze` reports 2 errors. Flutter 3.50 also adds ~45 deprecation infos vs CI 3.44.
