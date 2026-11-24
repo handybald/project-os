@@ -11,7 +11,7 @@ import shlex
 from collections.abc import Callable
 from typing import Any
 
-from projectos.config import remote_execution_allowed
+from projectos.config import remote_execution_allowed, resolve_workflow
 from projectos.core.decision_manager import DecisionManager
 from projectos.core.orchestrator import Orchestrator
 from projectos.core.task_manager import TaskManager
@@ -344,7 +344,10 @@ class TelegramCore:
         ]
 
     async def cmd_run(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
-        return await self._start(ident, args, uid, "feature-development")
+        wf = "fast"
+        if args and args[0] in self.app.project_ids():
+            wf = resolve_workflow(self.app.workspace, self.app.project(args[0]).config)
+        return await self._start(ident, args, uid, wf)
 
     async def cmd_plan(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
         return await self._start(ident, args, uid, "planning")

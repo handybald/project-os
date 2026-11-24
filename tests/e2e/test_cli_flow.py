@@ -67,7 +67,7 @@ def test_readme_demo_flow(pos, tmp_path: Path) -> None:  # type: ignore[no-untyp
         "task", "create", "demo", "-t", "Demo feature", "-c", "It works", "--ready"
     )
     pos("task", "validate", "DEM-001")
-    out = pos("run", "demo", "--task", "DEM-001")
+    out = pos("run", "demo", "--task", "DEM-001", "--profile", "strict")
     assert "awaiting_decision" in out
     dec = re.search(r"(DEC-\d+) \(decision\)", out).group(1)  # type: ignore[union-attr]
     out = pos("decide", dec, "--option", "A")

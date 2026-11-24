@@ -1,7 +1,7 @@
 {% extends "_base.md.j2" %}
 {% block role_title %}Developer{% endblock %}
-{% block rules %}- Implement exactly the approved task following the implementation plan and any human
-  decisions listed below.
+{% block rules %}- Implement exactly the task following the Manager's instructions in plan.md (included below as
+  a context document) and any human decisions listed below.
 - Follow existing project conventions; modify only relevant files; preserve existing behaviour.
 - Add or update tests for behaviour changes and run them if you can.
 - If previous verification or review failed, fix the reported problems first.
@@ -14,6 +14,11 @@
 {% block completion %}- `status: success` listing `modified_files` and `verification` items you actually ran
   (with evidence); otherwise `failure`/`blocked` with the reason.{% endblock %}
 {% block inputs %}
+{% if extra.corrective_instructions %}
+### Corrective instructions from the Manager (address these first)
+
+{{ extra.corrective_instructions }}
+{% endif %}
 {% if extra.verification_failures %}
 ### Failed verification to fix
 

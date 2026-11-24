@@ -3,6 +3,8 @@ schema_version: 1
 workspace:
   name: {{ name | tojson }}
   default_autonomy_level: 2
+  # Workflow profile for `pos run`: fast (Manager+Developer, default) | standard (+Reviewer) | strict (all specialists)
+  default_profile: fast
 
 daemon:
   max_concurrent_runs: 3

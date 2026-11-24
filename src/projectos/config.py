@@ -117,8 +117,17 @@ class ApprovalSettings(Strict):
     merge: bool = True
 
 
+Profile = Literal["fast", "standard", "strict"]
+PROFILE_WORKFLOWS: dict[str, str] = {
+    "fast": "fast",
+    "standard": "standard",
+    "strict": "feature-development",
+}
+
+
 class WorkspaceInfo(Strict):
     name: str = "personal-development"
+    default_profile: Profile = "fast"
     default_autonomy_level: int = Field(default=2, ge=0, le=3)
 
 
@@ -211,6 +220,8 @@ class ProjectConfig(Strict):
     verification: VerificationSettings = Field(default_factory=VerificationSettings)
     approval: ApprovalSettings = Field(default_factory=ApprovalSettings)
     telegram: ProjectTelegram = Field(default_factory=ProjectTelegram)
+    # Default workflow profile for this project (overrides the workspace default).
+    workflow_profile: Profile | None = None
     # Context references always included for this project (relative to repo root).
     context: list[str] = Field(default_factory=list)
 
@@ -336,3 +347,18 @@ def remote_execution_allowed(ws: WorkspaceConfig, proj: ProjectConfig | None) ->
     if proj is None:
         return True
     return proj.telegram.enabled and proj.telegram.allow_remote_execution
+
+
+def resolve_workflow(
+    ws: WorkspaceConfig,
+    proj: ProjectConfig | None,
+    profile: str | None = None,
+    workflow: str | None = None,
+) -> str:
+    """Explicit workflow > explicit profile > project profile > workspace default (fast)."""
+    if workflow:
+        return workflow
+    chosen = profile or (proj.workflow_profile if proj else None) or ws.workspace.default_profile
+    if chosen not in PROFILE_WORKFLOWS:
+        raise ConfigError(f"unknown profile {chosen!r}; use fast, standard or strict")
+    return PROFILE_WORKFLOWS[chosen]

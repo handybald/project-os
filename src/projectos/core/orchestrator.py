@@ -549,6 +549,13 @@ class Orchestrator:
                 return RunStatus.PAUSED
             if outcome == "__blocked__":
                 return self._block(run_id, cp, wf, note)
+            if (
+                sdef.review
+                and outcome == "review_approved"
+                and any(v.get("exit_code") not in (0, None) for v in self._latest_batch(cp))
+            ):
+                outcome = "review_rejected"
+                note = "engine override: approval refused because verification failed"
             if sdef.review and outcome == "review_rejected":
                 cp.review_iterations += 1
                 self._emit("review.rejected", run, note)
@@ -790,7 +797,7 @@ class Orchestrator:
         else:
             cwd = proj.root
         task = TaskManager(proj).load(run["task_id"]) if run.get("task_id") else None
-        extra = self._extra_inputs(cp, role, cwd)
+        extra = self._extra_inputs(cp, role, cwd, sdef)
         built = ContextBuilder(self.app.workspace_root, proj).build(
             role=role,
             template=sdef.prompt,
@@ -886,6 +893,9 @@ class Orchestrator:
         cp.last_results[name] = result.model_dump(mode="json", exclude={"details"}) | {
             "provider": assignment.provider
         }
+        if sdef.review or role == "manager":
+            # evaluators' details carry corrective instructions for the next developer call
+            cp.last_results[name]["details"] = result.details[:8000]
 
         if sdef.access == "write" and cwd != proj.root and cp.base_commit:
             changed = git.changed_files(cwd, cp.base_commit)
@@ -896,7 +906,7 @@ class Orchestrator:
             cp.last_results[name]["changed_files"] = changed
             if violations:
                 return "__blocked__", "policy violation: " + "; ".join(violations)
-        self._record_artifacts(run, proj, name, role, result)
+        self._record_artifacts(run, proj, name, role, result, review=sdef.review)
 
         if result.status == ResultStatus.DECISION_REQUIRED:
             if not result.decision_requests:
@@ -966,16 +976,27 @@ class Orchestrator:
                 out[rel] = "<unreadable>"
         return out
 
-    def _extra_inputs(self, cp: Checkpoint, role: str, cwd: Path) -> dict[str, Any]:
+    @staticmethod
+    def _latest_batch(cp: Checkpoint) -> list[dict[str, Any]]:
+        if not cp.verification:
+            return []
+        batch = cp.verification[-1].get("batch")
+        return [v for v in cp.verification if v.get("batch") == batch]
+
+    def _extra_inputs(
+        self, cp: Checkpoint, role: str, cwd: Path, sdef: StateDef | None = None
+    ) -> dict[str, Any]:
         extra: dict[str, Any] = {
             "previous_results": {
                 k: v for k, v in cp.last_results.items() if not k.startswith("__")
             },
             "decisions": [d for d in cp.decisions if d.get("kind") == "decision"],
         }
-        failures = [v for v in cp.verification[-10:] if v.get("exit_code") != 0]
+        latest = self._latest_batch(cp)
         if role == "developer":
-            extra["verification_failures"] = failures[-3:]
+            extra["verification_failures"] = [
+                v for v in latest if v.get("exit_code") not in (0, None)
+            ]
             review = next(
                 (
                     v
@@ -985,14 +1006,22 @@ class Orchestrator:
                 None,
             )
             extra["review_findings"] = review.get("findings", []) if review else []
-        if role == "reviewer":
+            extra["corrective_instructions"] = review.get("details", "") if review else ""
+        if role == "reviewer" or (sdef is not None and sdef.review):
             if cp.base_commit and cp.worktree:
                 extra["diff"] = redact(git.diff(Path(cp.worktree), cp.base_commit))
-            extra["verification_results"] = cp.verification[-10:]
+            extra["verification_results"] = latest
+            extra["unverified"] = cp.unverified
         return extra
 
     def _record_artifacts(
-        self, run: dict[str, Any], proj: ProjectHandle, name: str, role: str, result: AgentResult
+        self,
+        run: dict[str, Any],
+        proj: ProjectHandle,
+        name: str,
+        role: str,
+        result: AgentResult,
+        review: bool = False,
     ) -> None:
         if not run.get("task_id"):
             if result.details:
@@ -1002,9 +1031,14 @@ class Orchestrator:
         tm = TaskManager(proj)
         tdir = tm.task_dir(run["task_id"])
         stamp = f"<!-- {run['id']} · {name} · {role} · {_now()} -->"
-        if role in ("manager", "architect") and result.status in (
-            ResultStatus.SUCCESS,
-            ResultStatus.DECISION_REQUIRED,
+        if (
+            not review
+            and role in ("manager", "architect")
+            and result.status
+            in (
+                ResultStatus.SUCCESS,
+                ResultStatus.DECISION_REQUIRED,
+            )
         ):
             plan = tdir / "plan.md"
             prev = (
@@ -1013,7 +1047,7 @@ class Orchestrator:
                 else f"# Plan — {run['task_id']}\n"
             )
             heading = (
-                "Task refinement (manager)"
+                "Instructions for the developer (manager)"
                 if role == "manager"
                 else "Implementation plan (architect)"
             )
@@ -1026,7 +1060,7 @@ class Orchestrator:
                         "Implementation Plan",
                         f"See [plan.md](plan.md). Summary: {result.summary}",
                     )
-        elif role == "reviewer":
+        elif review or role == "reviewer":
             rev = tdir / "review.md"
             prev = (
                 rev.read_text(encoding="utf-8")
@@ -1050,7 +1084,13 @@ class Orchestrator:
             atomic_write(
                 rev,
                 f"{prev.rstrip()}\n\n## {result.status.value}\n\n{stamp}\n\n"
-                f"{result.summary}\n\n### Findings\n\n{findings}\n\n"
+                f"{result.summary}\n\n"
+                + (
+                    f"### Corrective instructions\n\n{result.details}\n\n"
+                    if result.status == ResultStatus.REVIEW_REJECTED and result.details
+                    else ""
+                )
+                + f"### Findings\n\n{findings}\n\n"
                 f"### Acceptance criteria\n\n{crit}\n",
             )
 
@@ -1074,7 +1114,13 @@ class Orchestrator:
         if not commands:
             cp.unverified = True
             cp.verification.append(
-                {"state": name, "command": "(none configured)", "exit_code": None, "at": _now()}
+                {
+                    "state": name,
+                    "command": "(none configured)",
+                    "exit_code": None,
+                    "at": _now(),
+                    "batch": f"{name}-{cp.state_visits.get(name, 1)}",
+                }
             )
             return "skipped", "no verification commands configured (unverified)"
         cwd = Path(cp.worktree) if cp.worktree else proj.root
@@ -1104,6 +1150,7 @@ class Orchestrator:
                 "output_tail": tail,
                 "at": _now(),
                 "error": res.error,
+                "batch": f"{name}-{cp.state_visits.get(name, 1)}",
             }
             cp.verification.append(entry)
             if entry["exit_code"] != 0 or res.timed_out:

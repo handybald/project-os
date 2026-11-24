@@ -21,7 +21,14 @@ from typer.core import TyperGroup
 
 from projectos import TEMPLATE_VERSION, __version__
 from projectos.adapters import ADAPTERS, get_adapter
-from projectos.config import ROLES, AgentAssignment, ProjectConfig, dump_yaml, parse_model
+from projectos.config import (
+    ROLES,
+    AgentAssignment,
+    ProjectConfig,
+    dump_yaml,
+    parse_model,
+    resolve_workflow,
+)
 from projectos.core.decision_manager import DecisionManager
 from projectos.core.orchestrator import Orchestrator, builtin_workflows, load_workflow
 from projectos.core.policy_engine import POLICY_CATALOG
@@ -699,12 +706,15 @@ def run_cmd(
     project: str = typer.Argument(..., help="Project id (or 'status' RUN-ID)."),
     objective: str | None = typer.Argument(None),
     task: str | None = typer.Option(None, "--task"),
-    workflow: str = typer.Option("feature-development", "--workflow"),
+    profile: str | None = typer.Option(
+        None, "--profile", "-p", help="fast (default) | standard | strict"
+    ),
+    workflow: str | None = typer.Option(None, "--workflow", help="Explicit workflow name."),
     detach: bool = typer.Option(
         False, "--detach", help="Queue only; do not execute in the foreground."
     ),
 ) -> None:
-    """Start a workflow run: `pos run <project> "<objective>"` or `pos run <project> --task ID`.
+    """Start a run: `pos run <project> "<objective>"` or `pos run <project> --task ID`.
 
     `pos run status <RUN-ID>` shows a run."""
     if project == "status":
@@ -713,7 +723,9 @@ def run_cmd(
         return run_status(objective)  # type: ignore[arg-type]
     if not objective and not task:
         fail("provide an objective or --task")
-    _start(project, workflow, objective or "", task, detach)
+    a = get_app()
+    wf = resolve_workflow(a.workspace, a.project(project).config, profile, workflow)
+    _start(project, wf, objective or "", task, detach)
 
 
 @app.command()
