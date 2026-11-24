@@ -39,17 +39,17 @@ def test_init_is_idempotent_and_preserves_existing(tmp_path: Path) -> None:
             "README.md": "mine\n",
             "AGENTS.md": "my rules\n",
             "CLAUDE.md": "custom claude\n",
-            "management/Roadmap.md": "existing roadmap\n",
+            ".projectos/management/Roadmap.md": "existing roadmap\n",
         },
     )
     plan = init_project(repo, project_id="r", prefix="RR")
     actions = {f.path: f.action for f in plan.files}
     assert actions["AGENTS.md"] == "skip"
     assert actions["CLAUDE.md"] == "preserve"
-    assert actions["management/Roadmap.md"] == "preserve"
+    assert actions[".projectos/management/Roadmap.md"] == "preserve"
     assert (repo / "AGENTS.md").read_text() == "my rules\n"
     assert (repo / "CLAUDE.md").read_text() == "custom claude\n"
-    assert (repo / "management/Roadmap.md").read_text() == "existing roadmap\n"
+    assert (repo / ".projectos/management/Roadmap.md").read_text() == "existing roadmap\n"
     assert (repo / ".projectos/config.yaml").exists()
     first = snapshot(repo)
     plan2 = init_project(repo)

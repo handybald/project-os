@@ -23,5 +23,5 @@ fake-CLI tests in `tests/unit/test_adapters.py`.
 Adding a workflow: drop a YAML file in `resources/workflows/`; `test_builtin_workflows_valid`
 picks it up.
 
-Project OS manages itself: tasks live in `management/Tasks/POS-*`. Update task status and the
-handoff (`management/Reports/CURRENT-HANDOFF.md`) with evidence.
+Project OS manages itself: tasks live in `.projectos/management/Tasks/POS-*`. Update task status and the
+handoff (`.projectos/management/Reports/CURRENT-HANDOFF.md`) with evidence.

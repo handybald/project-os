@@ -459,7 +459,9 @@ def status(
 @app.command()
 def report(
     project: str | None = typer.Argument(None),
-    write: bool = typer.Option(False, "--write", help="Also write to management/Reports."),
+    write: bool = typer.Option(
+        False, "--write", help="Also write to the project's management Reports/."
+    ),
 ) -> None:
     """Evidence-based project report (Markdown)."""
     a = get_app()
@@ -1006,12 +1008,37 @@ def obsidian_doctor() -> None:
 # =============================================================== maintenance
 @app.command()
 def migrate(
-    project: str | None = typer.Argument(None), dry_run: bool = typer.Option(False, "--dry-run")
+    project: str | None = typer.Argument(None),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    move_management: bool = typer.Option(
+        False,
+        "--move-management",
+        help="Relocate the management directory to the default .projectos/management/.",
+    ),
+    to: str = typer.Option(".projectos/management", "--to", help="Target for --move-management."),
+    ref: list[str] = typer.Option(
+        [], "--ref", help="Extra repo files whose path references to update (repeatable)."
+    ),
 ) -> None:
-    """Bring managed template files up to the current template version (safe updates only)."""
+    """Template migrations; with --move-management, relocate the management directory."""
     a = get_app()
     for pid in [project] if project else a.project_ids():
         proj = a.project(pid)
+        if move_management:
+            active = [
+                r["id"] for r in a.store.list_runs(project=pid, statuses=list(rs.ACTIVE_RUNS))
+            ]
+            if active:
+                fail(f"{pid} has active runs ({', '.join(active)}); finish or cancel them first")
+            for line in project_service.move_management(
+                proj.root, to, reference_files=ref, dry_run=dry_run
+            ):
+                console.print(f"{pid}: {'would ' if dry_run else ''}{line}")
+            if not dry_run:
+                a.reload()
+                obsidian.sync(a)
+                console.print(f"{pid}: vault links refreshed")
+            continue
         manifest, plan_ = project_service.migration_plan(proj.root)
         console.print(
             f"{pid}: template v{manifest.get('template_version', '?')} → v{TEMPLATE_VERSION}"

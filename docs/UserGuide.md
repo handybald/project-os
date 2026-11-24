@@ -3,8 +3,8 @@
 ## Concepts
 
 - **Workspace**: your central Obsidian vault + global policies + registry. One per person.
-- **Managed project**: any git repo with `.projectos/config.yaml` and `management/`.
-- **Task**: `management/Tasks/<ID>/task.md`; ids like `FIN-001`. Status changes follow
+- **Managed project**: any git repo with `.projectos/config.yaml` and `.projectos/management/`.
+- **Task**: `.projectos/management/Tasks/<ID>/task.md`; ids like `FIN-001`. Status changes follow
   enforced transitions; `done` requires `verification.md` evidence.
 - **Run**: one execution of a workflow for a task, in an isolated git worktree.
 - **Decision / approval**: a persisted question that pauses a run until you answer it.
@@ -26,10 +26,10 @@ Nothing is modified until you run these commands yourself:
 pos init ~/Development/finance --dry-run          # inspect the plan
 pos init ~/Development/finance --id finance --prefix FIN
 pos onboard finance                               # read-only discovery report
-# review management/Reports/Onboarding-Report.md, then trust commands explicitly:
+# review .projectos/management/Reports/Onboarding-Report.md, then trust commands explicitly:
 pos configure finance --test-cmd '["uv","run","pytest","-q"]'
 pos onboard finance --agent                       # optional read-only agent draft
-git -C ~/Development/finance add AGENTS.md CLAUDE.md .projectos management && git commit
+git -C ~/Development/finance add AGENTS.md CLAUDE.md .projectos && git commit
 ```
 
 Existing `AGENTS.md`/`CLAUDE.md` are left untouched; `--integrate-agents` appends a clearly

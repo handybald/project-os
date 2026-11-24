@@ -4,7 +4,7 @@ project:
   id: project-os
   name: "Project OS"
   task_prefix: POS
-  management_dir: management
+  management_dir: .projectos/management
 
 git:
   base_branch: "main"

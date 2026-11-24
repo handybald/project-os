@@ -29,6 +29,8 @@ ROLES = (
 Role = Literal[
     "portfolio_manager", "manager", "architect", "developer", "qa", "reviewer", "knowledge_curator"
 ]
+# Project OS files live under .projectos/; management documents are Git-versioned there.
+DEFAULT_MANAGEMENT_DIR = ".projectos/management"
 PROJECT_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
 PREFIX_RE = re.compile(r"^[A-Z][A-Z0-9]{1,7}$")
 
@@ -146,7 +148,7 @@ class ProjectInfo(Strict):
     id: str
     name: str
     task_prefix: str
-    management_dir: str = "management"
+    management_dir: str = DEFAULT_MANAGEMENT_DIR
 
     @field_validator("id")
     @classmethod

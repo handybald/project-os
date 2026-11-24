@@ -52,7 +52,7 @@ uv tool install "projectos[telegram] @ git+https://github.com/OWNER/project-os.g
 pos workspace init ~/Development/workspace          # central vault + workspace.yaml
 mkdir /tmp/demo && cd /tmp/demo && git init -q -b main \
   && echo "print('hi')" > app.py && git add . && git commit -qm init
-pos init . --id demo --prefix DEM                   # adds AGENTS.md, .projectos/, management/
+pos init . --id demo --prefix DEM                   # adds AGENTS.md, .projectos/, .projectos/management/
 pos configure demo --test-cmd '["python3","-c","import greet; assert greet.greet()==\"hello\""]'
 cat > .projectos/mock-scenario.yaml <<'EOF'
 roles:
@@ -73,7 +73,7 @@ pos run demo --task DEM-001          # pauses: DEC-001 decision required
 pos decide DEC-001 --option A        # resumes the architect, implements, tests, reviews…
 pos approve DEC-002                  # final human approval → task done
 pos sync                             # dashboards in the vault
-pos task show DEM-001 && cat management/Tasks/DEM-001/verification.md
+pos task show DEM-001 && cat .projectos/management/Tasks/DEM-001/verification.md
 ```
 
 The implementation lives on branch `feature/DEM-001-add-greeting` in an isolated worktree
@@ -114,9 +114,9 @@ workspace-write modes for the developer. Project OS never passes "dangerous"/byp
 - [Configuration Reference](docs/Configuration.md) · [Workflow Specification](docs/Workflows.md)
 - [Architecture](docs/Architecture.md) · [Agent Protocol](docs/AgentProtocol.md) · [Threat Model](docs/ThreatModel.md)
 - [Developer Guide](docs/DeveloperGuide.md) · [Known Limitations](docs/KnownLimitations.md) · [ADRs](docs/adr/)
-- Project management of Project OS itself: [`management/`](management/Overview.md)
+- Project management of Project OS itself: [`.projectos/management/`](.projectos/management/Overview.md)
 
 ## License
 
-Not yet chosen (pending owner decision, see `management/Decisions/`). Until a license is
+Not yet chosen (pending owner decision, see `.projectos/management/Decisions/`). Until a license is
 added, no rights are granted beyond viewing.

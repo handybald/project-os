@@ -48,7 +48,7 @@ def test_scan_deterministic_rules(ctx: Ctx) -> None:
     assert c["LEAKY_NOTES.md"] == "manual_review"
     assert c["untracked_debug_notes.md"] == "extract_and_archive"
     assert c["copy_of_guide.md"] == "archive" or c["docs/guide.md"] == "archive"
-    assert not any(p.startswith("management/") for p in c)
+    assert not any(p.startswith(".projectos/") for p in c)
 
 
 def test_agent_cannot_remove_protected_files(ctx: Ctx) -> None:

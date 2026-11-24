@@ -3,7 +3,7 @@
 {% block rules %}- Classify every documentation file in the inventory below into exactly one class:
   {{ extra.classes | join(", ") }}.
   * keep: current, useful, authoritative. update: useful but outdated (say what).
-  * consolidate: its useful content belongs in a management/Knowledge file; then remove it.
+  * consolidate: its useful content belongs in a {{ project.management_dir }}/Knowledge file; then remove it.
   * convert_to_task: contains genuinely open work items. convert_to_decision: records a real
     decision. archive: historical with nothing worth extracting (AI session logs, prompts,
     superseded plans). extract_and_archive: historical but contains durable facts.

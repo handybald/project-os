@@ -13,8 +13,10 @@ updated_at: 2026-11-24
   immediately). Workspace/vault: `~/workspace/Development/workspace` (machine default).
 - Registered projects: `walletify` (~/workspace/Repos/portfolioManager), `project-os`.
 - Roles: manager/architect/reviewer → claude; developer/qa/curator → codex. Default profile: fast.
-- Daemon running (`pos daemon status`); Telegram **disabled** pending token revocation and the
-  owner's real numeric id (POS-020).
+- Daemon running (`pos daemon status`) with Telegram polling enabled (remote execution and
+  remote approval still disabled).
+- Layout: all Project OS files live in `.projectos/` (management in `.projectos/management/`);
+  this handoff is `.projectos/management/Reports/CURRENT-HANDOFF.md`.
 
 ## Verified this session
 
@@ -29,11 +31,8 @@ updated_at: 2026-11-24
 
 ## Open / blocked
 
-- POS-020 Telegram live: revoke the bot token (it appeared in logs during setup; logging is now
-  redacted), store the new token, set the owner's numeric id, `pos telegram enable`, restart the
-  daemon, `pos telegram test`, then `/status` from the phone.
-- POS-037 Flutter is not installed on this host → Walletify runs stop at verification with
-  "could not start". Install Flutter 3.44 (matches CI).
+- Flutter 3.50.1 is installed at `~/flutter` (CI pins 3.44.0). The daemon must be started with
+  `~/flutter/bin` on PATH (see README) or verification stops with "could not start".
 - Walletify management layer is uncommitted in that repo; agents in run worktrees only see
   committed files (e.g. AGENTS.md) until it is committed.
 

@@ -85,7 +85,7 @@ def render_templates(kind: str, params: dict[str, Any]) -> dict[str, tuple[str, 
         keep_trailing_newline=True,
         autoescape=False,  # noqa: S701
     )
-    mgmt = str(params.get("mgmt", "management"))
+    mgmt = str(params.get("mgmt", ".projectos/management"))
     out: dict[str, tuple[str, bool]] = {}
     for rel, node in _walk(_template_root(kind)):
         content = env.from_string(node.read_text(encoding="utf-8")).render(**params)

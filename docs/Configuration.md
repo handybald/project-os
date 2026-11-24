@@ -24,7 +24,9 @@ All files are YAML, validated with Pydantic (`extra="forbid"`: unknown keys are 
 
 ## `.projectos/config.yaml` (project repo)
 
-`project.{id, name, task_prefix, management_dir}`, `git.{base_branch, isolate_worktree}`,
+`project.{id, name, task_prefix, management_dir}` (default `management_dir`:
+`.projectos/management`; any other relative path, e.g. a legacy `management`, keeps working;
+move it with `pos migrate <project> --move-management`), `git.{base_branch, isolate_worktree}`,
 `agents` (per-role override), `execution` (overrides), `verification.{test,lint,typecheck}_commands`
 (**argv arrays**, e.g. `[["uv","run","pytest","-q"]]`; strings are rejected),
 `verification.command_timeout_seconds`, `approval`, `telegram.{enabled, allow_remote_execution}`,
@@ -47,3 +49,16 @@ All files are YAML, validated with Pydantic (`extra="forbid"`: unknown keys are 
 
 `POS_WORKSPACE`, `POS_CONFIG_DIR`, `POS_STATE_DIR`, `POS_TELEGRAM_TOKEN` (only with
 `token_source: env`). Variables starting with `POS_TELEGRAM` are stripped from agent environments.
+
+## Repository layout and Git
+
+Everything Project OS adds lives in `.projectos/` (plus `AGENTS.md`/`CLAUDE.md` entry points):
+`config.yaml`, `manifest.yaml`, optional `workflows/`, `prompts/`, `agents/`, and
+`management/` (tasks, knowledge, decisions, reports). All of it is meant to be committed except
+`.projectos/runtime/` (locks), which `.projectos/.gitignore` excludes. Run logs, the SQLite
+database, worktrees and credentials live in the machine-local state directory, never in the repo.
+
+Agent write policy (enforced from git diffs): agents may change code and
+`<management_dir>/Knowledge/**`; tasks, decisions and reports are written only by Project OS;
+`.projectos/` configuration, workflows, prompts and agent definitions, `.git` and CI workflows
+are never agent-writable.

@@ -38,8 +38,9 @@ POLICY_CATALOG: list[tuple[str, Enforcement, str]] = [
     (
         "protected paths",
         "enforced",
-        "Agent changes to .git, .projectos/ config, or (for the "
-        "knowledge curator) non-knowledge files stop the run.",
+        "Agents may edit code and <mgmt>/Knowledge only. Changes to .git, CI workflows, "
+        ".projectos/ configuration/policies/workflows/agents, or engine-owned management "
+        "records stop the run.",
     ),
     (
         "new dependencies need approval",
@@ -93,12 +94,31 @@ POLICY_CATALOG: list[tuple[str, Enforcement, str]] = [
 PROTECTED_PATTERNS = [
     ".git",
     ".git/*",
-    ".projectos/config.yaml",
-    ".projectos/manifest.yaml",
-    ".projectos/workflows/*",
-    ".projectos/prompts/*",
     ".github/workflows/*",
 ]
+
+
+def classify_project_path(path: str, mgmt_dir: str) -> str:
+    """Who may change a repository path during an agent state.
+
+    - "knowledge": agent-editable project knowledge (`<mgmt>/Knowledge/**`).
+    - "engine": management records Project OS writes itself through controlled operations
+      (tasks, decisions, reports, indexes, other management documents).
+    - "trusted": configuration, policies, workflows, prompts, agent definitions, manifest, and
+      anything else under `.projectos/`; never agent-writable.
+    - "protected": Git metadata and CI definitions.
+    - "code": everything else.
+    """
+    mgmt = mgmt_dir.rstrip("/")
+    if any(fnmatch.fnmatch(path, pat) for pat in PROTECTED_PATTERNS):
+        return "protected"
+    if path.startswith(f"{mgmt}/Knowledge/"):
+        return "knowledge"
+    if path == mgmt or path.startswith(f"{mgmt}/"):
+        return "engine"
+    if path == ".projectos" or path.startswith(".projectos/"):
+        return "trusted"
+    return "code"
 
 
 @dataclass
@@ -153,12 +173,23 @@ class PolicyEngine:
         return PolicyDecision("decision_required" if reasons else "approved", reasons)
 
     def check_changes(self, role: str, changed: list[str], mgmt_dir: str) -> list[str]:
-        """Return violations for files an agent changed (from git, not from the agent)."""
+        """Return violations for files an agent changed (from git, not from the agent).
+
+        Agents may edit code and `<mgmt>/Knowledge/**`. Management records (tasks,
+        decisions, reports) are written only by Project OS itself; trusted `.projectos/`
+        configuration, policies, workflows and agent definitions are never agent-writable.
+        """
         violations = []
         for path in changed:
-            if any(fnmatch.fnmatch(path, pat) for pat in PROTECTED_PATTERNS):
+            kind = classify_project_path(path, mgmt_dir)
+            if kind in ("protected", "trusted"):
                 violations.append(f"{role} modified protected path {path}")
-            elif role == "knowledge_curator" and not path.startswith(f"{mgmt_dir}/Knowledge/"):
+            elif kind == "engine":
+                violations.append(
+                    f"{role} modified Project OS management record {path} "
+                    "(only Project OS may write it)"
+                )
+            elif role == "knowledge_curator" and kind != "knowledge":
                 violations.append(f"knowledge curator modified non-knowledge file {path}")
         return violations
 
