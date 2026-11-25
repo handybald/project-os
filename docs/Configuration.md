@@ -62,3 +62,16 @@ Agent write policy (enforced from git diffs): agents may change code and
 `<management_dir>/Knowledge/**`; tasks, decisions and reports are written only by Project OS;
 `.projectos/` configuration, workflows, prompts and agent definitions, `.git` and CI workflows
 are never agent-writable.
+
+## Running real projects: environment and verification
+
+| Setting | Where | Purpose |
+|---|---|---|
+| `extra_path` | `machine.yaml` (`pos workspace configure --path-add ~/flutter/bin`) | Tool directories prepended to PATH for agents and verification (daemon included). |
+| `git.worktree_files` | project config | `{target: source}` gitignored files a run worktree needs (e.g. a placeholder `lib/firebase_options.dart`). Targets must be gitignored; never put real secrets in a committed source. |
+| `agents.<role>.fallback` | workspace/project (`pos workspace configure --fallback manager=codex`) | One retry with another provider when the role's provider reports a rate/usage limit. Without it the run pauses with the provider's message (e.g. reset time). |
+| `verification.skip_for_docs_only`, `docs_patterns` | project config | Documentation-only diffs skip lint/test commands; recorded as SKIPPED (never as passed). |
+
+Verification failures are compared with the base commit (once per command and base commit, cached in the state directory). A failure that also occurs on the base commit with no new diagnostics is recorded as **pre-existing** and does not block the run; new diagnostics do. Files modified by verification tools (lockfiles, generated code) are restored so only the agent's changes form the diff.
+
+Running an existing task: `pos run <project> --task WAL-004` or `pos run <project> WAL-004`. An unknown task id is rejected before anything is created or invoked.

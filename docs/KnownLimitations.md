@@ -30,3 +30,6 @@ Verified = exercised by the automated test suite. Everything else is stated expl
 - **Log retention** is not automated; run logs accumulate under the state directory.
 - **Windows** is not supported (Unix sockets, process groups, flock).
 - **License** not chosen.
+- **Pre-existing failure detection** compares normalized diagnostic lines with the base commit;
+  tools whose output is not line-oriented may be misjudged (then the failure counts as new).
+- **Docs-only skip** relies on `docs_patterns`; adjust it if a project generates code from docs.
