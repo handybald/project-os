@@ -86,3 +86,12 @@ Commit Walletify's management layer and cleanup, install Flutter, then start rea
   codex 50/antigravity 50, architect/reviewer/curator antigravity, qa codex, portfolio claude.
 - Antigravity validated live (agy 1.5.16): read-only and write calls, and a full fast run
   (manager + developer on agy) on a disposable repo — structured output under --sandbox.
+
+## 2026-11-26 — Management context snapshot
+
+- Worktree runs get a per-run snapshot of the current management context (run dir
+  `context/current`, manifest with version/digest), refreshed before every agent call;
+  Claude/Antigravity get `--add-dir`, Codex reads it in place. No management commit needed.
+- Optional `management.checkpoint_commits` (project config, off by default).
+- Validated live on a disposable repo (claude manager + codex developer, nothing committed).
+- RUN-0010 (WAL-013 planning) completed undisturbed; daemon restarted afterwards.
