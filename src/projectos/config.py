@@ -44,8 +44,28 @@ class AgentAssignment(Strict):
     model: str | None = None
     # Free-form provider options (e.g. mock scenario path). Never interpreted as shell.
     options: dict[str, Any] = Field(default_factory=dict)
-    # Provider used once when this one reports a rate/usage limit (explicit opt-in).
-    fallback: ProviderName | None = None
+    # Weighted provider pool, e.g. {claude: 70, antigravity: 30}. Empty = just `provider`.
+    providers: dict[ProviderName, int] = Field(default_factory=dict)
+    # Provider(s) tried, in order, when the selected one is rate limited or unavailable.
+    fallback: ProviderName | list[ProviderName] | None = None
+
+    @field_validator("providers")
+    @classmethod
+    def _weights(cls, v: dict[str, int]) -> dict[str, int]:
+        for name, w in v.items():
+            if not isinstance(w, int) or w < 0:
+                raise ValueError(f"weight for {name} must be a non-negative integer")
+        if v and not any(v.values()):
+            raise ValueError("at least one provider weight must be positive")
+        return v
+
+    def pool(self) -> dict[str, int]:
+        return {k: w for k, w in self.providers.items() if w > 0} or {self.provider: 1}
+
+    def fallbacks(self) -> list[str]:
+        if self.fallback is None:
+            return []
+        return [self.fallback] if isinstance(self.fallback, str) else list(self.fallback)
 
 
 class ExecutionSettings(Strict):

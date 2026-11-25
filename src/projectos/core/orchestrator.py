@@ -41,6 +41,7 @@ from projectos.core.context_builder import ContextBuilder
 from projectos.core.decision_manager import DecisionManager
 from projectos.core.event_bus import EventBus
 from projectos.core.policy_engine import PolicyEngine, classify_project_path
+from projectos.core.routing import ProviderRouter
 from projectos.core.task_manager import TaskManager
 from projectos.daemon.process_manager import run_process, scrubbed_env
 from projectos.exceptions import (
@@ -986,7 +987,9 @@ class Orchestrator:
     ) -> tuple[str, str]:
         role = sdef.role or "developer"
         assignment = effective_agent(self.app.workspace, proj.config, role)
-        adapter = get_adapter(assignment.provider)
+        router = ProviderRouter(self.store)
+        provider = router.choose(role, assignment, affinity=cp.providers.get(role))
+        cp.providers[role] = provider
         # Every agent of a worktree workflow sees the same tree (the run branch), so the
         # manager never plans against files the developer cannot see.
         if sdef.access == "write" or wf.requires_worktree:
@@ -1008,19 +1011,7 @@ class Orchestrator:
         key = f"{cp.agent_calls:02d}-{name}"
         rdir = self.run_dir(run["id"])
         (rdir / f"{key}.prompt.md").write_text(built.prompt, encoding="utf-8")
-        inv = self.store.start_invocation(
-            run_id=run["id"],
-            project=proj.id,
-            state=name,
-            role=role,
-            provider=assignment.provider,
-            context_manifest=built.manifest(),
-            stdout_path=str(rdir / f"{key}.stdout.log"),
-            stderr_path=str(rdir / f"{key}.stderr.log"),
-        )
         self.store.update_run(run["id"], checkpoint=cp)
-        if self.app.workspace.telegram.notifications.agent_started:
-            self._emit("agent.started", run, f"{role} ({assignment.provider}) started", role=role)
 
         def on_start(pid: int) -> None:
             (rdir / "active.pid").write_text(str(pid), encoding="utf-8")
@@ -1032,7 +1023,7 @@ class Orchestrator:
             access=sdef.access,
             run_dir=rdir,
             timeout=pe.execution.timeout_seconds,
-            model=assignment.model,
+            model=None,
             schema=result_json_schema(),
             invocation_key=key,
             on_start=on_start,
@@ -1047,51 +1038,32 @@ class Orchestrator:
             },
         )
         before = self._fingerprint(cwd, cp) if sdef.access == "write" else {}
-        resp = await adapter.invoke(req, cancel)
-        (rdir / "active.pid").unlink(missing_ok=True)
-        result = resp.result
-        self.store.finish_invocation(
-            inv,
-            status=result.status.value,
-            exit_code=resp.exit_code,
-            session_id=resp.session_id,
-            cost_usd=resp.cost_usd,
-            usage=resp.usage,
-            error=resp.error,
-        )
-        provider_used = assignment.provider
-        if (
-            result.status == ResultStatus.RATE_LIMITED
-            and assignment.fallback
-            and assignment.fallback != assignment.provider
-            and not cancel.is_set()
-        ):
-            # Explicitly configured alternative provider: one bounded retry, recorded.
-            fb = assignment.fallback
-            self._emit(
-                "agent.failed",
-                run,
-                f"{role}: {assignment.provider} rate limited ({result.summary[:160]}); "
-                f"retrying once with fallback {fb}",
-                role=role,
-            )
-            cp.agent_calls += 1
-            key_fb = f"{cp.agent_calls:02d}-{name}-{fb}"
+        tried: set[str] = set()
+        while True:
+            # One provider performs the work; another is tried only after a rate limit.
+            tried.add(provider)
+            req.model = assignment.model if provider == assignment.provider else None
             inv = self.store.start_invocation(
                 run_id=run["id"],
                 project=proj.id,
                 state=name,
                 role=role,
-                provider=fb,
+                provider=provider,
                 context_manifest=built.manifest(),
-                stdout_path=str(rdir / f"{key_fb}.stdout.log"),
-                stderr_path=str(rdir / f"{key_fb}.stderr.log"),
+                stdout_path=str(rdir / f"{req.invocation_key}.stdout.log"),
+                stderr_path=str(rdir / f"{req.invocation_key}.stderr.log"),
             )
-            req.invocation_key, req.model = key_fb, None
-            resp = await get_adapter(fb).invoke(req, cancel)
+            if self.app.workspace.telegram.notifications.agent_started:
+                self._emit(
+                    "agent.started",
+                    run,
+                    f"{role} via {provider} started",
+                    role=role,
+                    provider=provider,
+                )
+            resp = await get_adapter(provider).invoke(req, cancel)
             (rdir / "active.pid").unlink(missing_ok=True)
             result = resp.result
-            provider_used = fb
             self.store.finish_invocation(
                 inv,
                 status=result.status.value,
@@ -1101,6 +1073,25 @@ class Orchestrator:
                 usage=resp.usage,
                 error=resp.error,
             )
+            if result.status != ResultStatus.RATE_LIMITED or cancel.is_set():
+                break
+            until = router.mark_limited(provider, result.summary)
+            nxt = router.choose(role, assignment, exclude=tried)
+            if nxt in tried or not router.usable(nxt):
+                break
+            self._emit(
+                "agent.failed",
+                run,
+                f"{role}: {provider} rate limited until {until:%Y-%m-%d %H:%M} UTC; "
+                f"switching to {nxt}",
+                role=role,
+                provider=provider,
+            )
+            cp.agent_calls += 1
+            req.invocation_key = f"{cp.agent_calls:02d}-{name}-{nxt}"
+            provider = nxt
+            cp.providers[role] = provider  # affinity follows the provider doing the work
+        provider_used = provider
         if result.status == ResultStatus.INTERRUPTED or cancel.is_set():
             return "__cancelled__", "cancelled"
         if result.status in HARNESS_PAUSE:
@@ -1108,8 +1099,8 @@ class Orchestrator:
                 self._emit(
                     "authentication.required",
                     run,
-                    f"{assignment.provider}: {result.summary}",
-                    provider=assignment.provider,
+                    f"{provider_used}: {result.summary}",
+                    provider=provider_used,
                 )
             cp.state_visits[name] -= 1
             hint = (
@@ -1134,8 +1125,9 @@ class Orchestrator:
             )
             else "agent.failed",
             run,
-            f"{role}: {result.status.value} — {result.summary[:200]}",
+            f"{role} via {provider_used}: {result.status.value} — {result.summary[:200]}",
             role=role,
+            provider=provider_used,
         )
         cp.last_results[name] = result.model_dump(mode="json", exclude={"details"}) | {
             "provider": provider_used,
@@ -1939,7 +1931,8 @@ class Orchestrator:
         """Read-only consultation. Never modifies files (provider read-only mode)."""
         proj, pe = self._ctx(project_id)
         assignment = effective_agent(self.app.workspace, proj.config, role)
-        adapter = get_adapter(assignment.provider)
+        provider = ProviderRouter(self.store).choose(role, assignment)
+        adapter = get_adapter(provider)
         built = ContextBuilder(self.app.workspace_root, proj).build(
             role=role, template="ask", objective=question, access="read"
         )
@@ -1950,7 +1943,7 @@ class Orchestrator:
             project=proj.id,
             state=None,
             role=role,
-            provider=assignment.provider,
+            provider=provider,
             context_manifest=built.manifest(),
             stdout_path=str(rdir / f"{key}.stdout.log"),
             stderr_path=str(rdir / f"{key}.stderr.log"),
@@ -1963,7 +1956,7 @@ class Orchestrator:
                 access="read",
                 run_dir=rdir,
                 timeout=pe.execution.timeout_seconds,
-                model=assignment.model,
+                model=assignment.model if provider == assignment.provider else None,
                 schema=result_json_schema(),
                 invocation_key=key,
                 options={

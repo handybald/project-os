@@ -36,7 +36,8 @@ def test_commands_never_use_dangerous_flags(tmp_path: Path, name: str, access: s
     if access == "read":
         assert {"read-only", "plan"} & set(argv), argv
     # prompt never interpolated into another argument
-    assert all("PROMPT" not in a_ or a_ == "PROMPT; rm -rf / $(id)" for a_ in argv)
+    assert all("PROMPT" not in a_ or a_.endswith("PROMPT; rm -rf / $(id)") for a_ in argv)
+    assert sum("PROMPT" in a_ for a_ in argv) <= 1
     if name in ("codex", "claude"):
         assert stdin and stdin.startswith("PROMPT")
 

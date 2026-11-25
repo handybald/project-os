@@ -373,7 +373,10 @@ def agent_classify(app: App, project: ProjectHandle, docs: list[DocFile]) -> dic
     """One grouped, read-only call. Returns {"files": {...}, "knowledge": [...], ...}."""
     role = "manager"
     assignment = effective_agent(app.workspace, project.config, role)
-    adapter = get_adapter(assignment.provider)
+    from projectos.core.routing import ProviderRouter
+
+    provider = ProviderRouter(app.store).choose(role, assignment)
+    adapter = get_adapter(provider)
     built = ContextBuilder(app.workspace_root, project).build(
         role=role,
         template="knowledge_classify",
@@ -388,7 +391,7 @@ def agent_classify(app: App, project: ProjectHandle, docs: list[DocFile]) -> dic
         project=project.id,
         state="knowledge_classify",
         role=role,
-        provider=assignment.provider,
+        provider=provider,
         context_manifest=built.manifest(),
         stdout_path=str(rdir / f"{key}.stdout.log"),
         stderr_path=str(rdir / f"{key}.stderr.log"),
@@ -403,7 +406,7 @@ def agent_classify(app: App, project: ProjectHandle, docs: list[DocFile]) -> dic
                 access="read",
                 run_dir=rdir,
                 timeout=ex.timeout_seconds,
-                model=assignment.model,
+                model=assignment.model if provider == assignment.provider else None,
                 schema=result_json_schema(),
                 invocation_key=key,
                 options={
@@ -427,7 +430,7 @@ def agent_classify(app: App, project: ProjectHandle, docs: list[DocFile]) -> dic
         raise ValidationError(
             f"classification agent returned {resp.result.status.value}: {resp.result.summary}"
         )
-    return _parse_classification(resp.result.details)
+    return {**_parse_classification(resp.result.details), "_provider": provider}
 
 
 def _parse_classification(details: str) -> dict[str, Any]:
@@ -491,7 +494,7 @@ def create_proposal(
         data = agent_classify(app, project, docs)
         notes = merge_agent(docs, data)
         knowledge = [k for k in data.get("knowledge", []) if isinstance(k, dict)]
-        agent_used = effective_agent(app.workspace, project.config, "manager").provider
+        agent_used = str(data.get("_provider", "unknown"))
     pid = "CON-" + datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     proposal = {
         "schema_version": 1,

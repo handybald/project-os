@@ -296,6 +296,8 @@ class TelegramCore:
             f"{t['at'][11:19]} {t['from_state']} --{t['outcome']}--> {t['to_state']}"
             for t in tr[-25:]
         ]
+        for inv in self.app.store.invocations(args[0])[-8:]:
+            lines.append(f"· {inv['state']}: {inv['role']} via {inv['provider']} → {inv['status']}")
         if run.get("error"):
             lines.append(f"Note: {run['error'][:300]}")
         buttons = []

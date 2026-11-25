@@ -287,6 +287,11 @@ def workspace_configure(
     ),
     autonomy: int | None = typer.Option(None, min=0, max=3),
     max_concurrent_runs: int | None = typer.Option(None, min=1),
+    pool: list[str] = typer.Option(
+        [],
+        "--pool",
+        help="role=provider:weight,... e.g. manager=claude:70,antigravity:30 (repeatable)",
+    ),
     path_add: list[str] = typer.Option(
         [], "--path-add", help="Machine-local dir prepended to PATH for agents/verification."
     ),
@@ -315,6 +320,21 @@ def workspace_configure(
         cfg.agents[role] = AgentAssignment(  # type: ignore[index]
             provider=prov,  # type: ignore[arg-type]
             fallback=current.fallback if current else None,
+        )
+    for spec in pool:
+        role, _, rest = spec.partition("=")
+        weights: dict[str, int] = {}
+        for item in rest.split(","):
+            prov, _, w = item.partition(":")
+            if prov not in ADAPTERS or not w.isdigit():
+                fail(f"invalid --pool {spec!r}")
+            weights[prov] = int(w)
+        if role not in ROLES:
+            fail(f"invalid role in --pool {spec!r}")
+        current = cfg.agents.get(role) or AgentAssignment()  # type: ignore[call-overload]
+        primary = max(weights, key=lambda k: weights[k])
+        cfg.agents[role] = current.model_copy(  # type: ignore[index]
+            update={"providers": weights, "provider": primary}
         )
     for spec in fallback:
         role, _, prov = spec.partition("=")
@@ -872,6 +892,8 @@ def run_status(run_id: str, as_json: bool = False) -> None:
         f"{cp.agent_calls} · repairs: {cp.repair_iterations} · review rejections: "
         f"{cp.review_iterations}"
     )
+    if cp.providers:
+        console.print("providers: " + ", ".join(f"{r}={p}" for r, p in cp.providers.items()))
     if cp.branch:
         console.print(f"branch: {cp.branch} · worktree: {cp.worktree}")
     if run.get("error"):
@@ -890,6 +912,7 @@ def logs(
     console.print(
         f"[bold]{run_id}[/bold] {run['project']} · {run['workflow']} · task "
         f"{run.get('task_id') or '—'} · [bold]{run['status']}[/bold] at {cp.state}"
+        + (" · " + ", ".join(f"{r}={p}" for r, p in cp.providers.items()) if cp.providers else "")
     )
     if run.get("error"):
         console.print(f"[yellow]reason:[/yellow] {escape(run['error'])}")
@@ -1468,6 +1491,119 @@ def providers_list(as_json: bool = typer.Option(False, "--json")) -> None:
             + (f"\n  notes: {'; '.join(r['notes'])}" if r["notes"] else ""),
             markup=False,
         )
+
+
+@providers_app.command("status")
+def providers_status(as_json: bool = typer.Option(False, "--json")) -> None:
+    """Usage per provider from Project OS's own invocation records, plus availability and
+    known rate-limit resets. Remaining subscription quota is never estimated."""
+    from projectos.core.routing import ProviderRouter, installed
+
+    a = get_app()
+    router = ProviderRouter(a.store)
+    rows = a.store._conn.execute(
+        "SELECT provider, COUNT(*) n, "
+        "SUM(CASE WHEN status IN ('success','review_approved','review_rejected',"
+        "'decision_required') THEN 1 ELSE 0 END) ok, "
+        "SUM(CASE WHEN status IN ('rate_limited') THEN 1 ELSE 0 END) limited, "
+        "SUM(CASE WHEN finished_at IS NOT NULL THEN "
+        "(julianday(finished_at)-julianday(started_at))*86400 ELSE 0 END) secs, "
+        "SUM(cost_usd) cost, MAX(started_at) last, "
+        "GROUP_CONCAT(usage, '\x1f') usages FROM invocations GROUP BY provider"
+    ).fetchall()
+    stats = {r["provider"]: dict(r) for r in rows}
+    out: list[dict[str, Any]] = []
+    for name in ADAPTERS:
+        r = stats.get(name, {})
+        tokens_in = tokens_out = reported = 0
+        for u in (r.get("usages") or "").split("\x1f"):
+            try:
+                d = json.loads(u) if u else None
+            except json.JSONDecodeError:
+                d = None
+            if isinstance(d, dict):
+                reported += 1
+                tokens_in += int(d.get("input_tokens") or 0)
+                tokens_out += int(d.get("output_tokens") or 0)
+        lim = router.limit(name)
+        n = int(r.get("n") or 0)
+        out.append(
+            {
+                "provider": name,
+                "installed": installed(name),
+                "available": installed(name) and lim is None,
+                "rate_limited_until": lim["until"] if lim else None,
+                "limit_message": lim["message"] if lim else None,
+                "invocations": n,
+                "succeeded": int(r.get("ok") or 0),
+                "failed": n - int(r.get("ok") or 0),
+                "rate_limited_calls": int(r.get("limited") or 0),
+                "duration_seconds": round(float(r.get("secs") or 0)),
+                "reported_cost_usd": round(r["cost"], 4) if r.get("cost") is not None else None,
+                "reported_tokens": {
+                    "input": tokens_in,
+                    "output": tokens_out,
+                    "calls_reporting": reported,
+                }
+                if reported
+                else None,
+                "last_used": r.get("last"),
+            }
+        )
+    if as_json:
+        out_json(out)
+        return
+    t = Table(title="Providers (Project OS invocations)")
+    for col in (
+        "Provider",
+        "Available",
+        "Calls",
+        "OK",
+        "Failed",
+        "Time",
+        "Tokens in/out",
+        "Reported cost",
+        "Rate limit",
+    ):
+        t.add_column(col)
+    for o in out:
+        if o["provider"] == "mock" and not o["invocations"]:
+            continue
+        tok = o["reported_tokens"]
+        t.add_row(
+            o["provider"],
+            "yes" if o["available"] else ("not installed" if not o["installed"] else "no"),
+            str(o["invocations"]),
+            str(o["succeeded"]),
+            str(o["failed"]),
+            f"{o['duration_seconds'] // 60}m{o['duration_seconds'] % 60:02d}s",
+            f"{tok['input']:,}/{tok['output']:,}" if tok else "unknown",
+            f"${o['reported_cost_usd']}" if o["reported_cost_usd"] is not None else "unknown",
+            f"until {o['rate_limited_until']}" if o["rate_limited_until"] else "—",
+        )
+    console.print(t)
+    ws = a.workspace
+    console.print("[bold]Routing[/bold] (workspace; projects may override)")
+    for role, asg in ws.agents.items():
+        pool = ", ".join(f"{p} {w}" for p, w in asg.pool().items())
+        fb = ", ".join(asg.fallbacks()) or "—"
+        console.print(f"  {role}: {pool}  · fallback: {fb}")
+    console.print(
+        "[dim]Remaining subscription quota is not reported by the CLIs and is not "
+        "estimated. Reported cost is the provider's figure (notional on "
+        "subscriptions).[/dim]"
+    )
+
+
+@providers_app.command("clear-limit")
+def providers_clear_limit(provider: str) -> None:
+    """Make a rate-limited provider selectable again before its recorded reset time."""
+    from projectos.core.routing import ProviderRouter
+
+    if provider not in ADAPTERS:
+        fail(f"unknown provider {provider!r}")
+    ProviderRouter(get_app().store).clear_limit(provider)
+    console.print(f"{provider}: limit cleared")
 
 
 @providers_app.command("smoke")

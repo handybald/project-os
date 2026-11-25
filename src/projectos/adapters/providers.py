@@ -287,9 +287,9 @@ class AntigravityAdapter(ProviderAdapter):
             "structured_output": True,
             "read_only_mode": True,
             "workspace_write": True,
-            "session_id": False,
+            "session_id": True,
             "session_continuation": False,
-            "usage_reporting": False,
+            "usage_reporting": True,
             "cost_reporting": False,
             "streaming_logs": False,
             "experimental": True,
@@ -298,6 +298,14 @@ class AntigravityAdapter(ProviderAdapter):
 
     def sandbox(self) -> str:
         return "provider modes (--mode plan|accept-edits) plus --sandbox terminal restrictions"
+
+    # With --sandbox, agy denies shell commands and ends the turn when the model tries one
+    # (verified with agy 1.5.16). Tell the model up front; Project OS runs verification itself.
+    PROMPT_PREFIX = (
+        "Environment note: shell/terminal commands are NOT available in this session. Use only "
+        "your file read, search and edit tools. Do not try to run tests or builds; Project OS "
+        "runs the project's verification commands after you.\n\n"
+    )
 
     def build(self, req: AgentRequest, exe: str) -> tuple[list[str], str | None]:
         argv = [
@@ -314,39 +322,49 @@ class AntigravityAdapter(ProviderAdapter):
             argv += ["--json-schema", json.dumps(req.schema)]
         if req.model:
             argv += ["--model", req.model]
-        argv += ["-p", req.prompt]  # argv element; never shell-interpreted
+        argv += ["-p", self.PROMPT_PREFIX + req.prompt]  # argv element; never shell-interpreted
         assert_safe(argv)
         return argv, None
 
     def normalize(self, req: AgentRequest, proc: ProcessResult) -> AgentResponse:
+        """agy 1.5.16 JSON: {conversation_id, status: SUCCESS|…, response, structured_output,
+        usage{input_tokens,…}, denied_actions[], duration_seconds}."""
         text = proc.stdout.strip()
         try:
             data = json.loads(text) if text else None
         except json.JSONDecodeError:
             data = None
-        if isinstance(data, dict):
-            for key in ("structured_output", "output", "result", "response", "text"):
-                val = data.get(key)
-                if isinstance(val, dict):
-                    return AgentResponse(
-                        parse_or_invalid(val),
-                        proc.exit_code,
-                        raw_stdout=proc.stdout,
-                        raw_stderr=proc.stderr,
-                    )
-                if isinstance(val, str) and val.strip():
-                    return AgentResponse(
-                        parse_or_invalid(val),
-                        proc.exit_code,
-                        raw_stdout=proc.stdout,
-                        raw_stderr=proc.stderr,
-                    )
+        if not isinstance(data, dict):
             return AgentResponse(
-                parse_or_invalid(data),
+                parse_or_invalid(text),
                 proc.exit_code,
                 raw_stdout=proc.stdout,
                 raw_stderr=proc.stderr,
             )
-        return AgentResponse(
-            parse_or_invalid(text), proc.exit_code, raw_stdout=proc.stdout, raw_stderr=proc.stderr
-        )
+        session = data.get("conversation_id")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+
+        def resp(result: Any) -> AgentResponse:
+            return AgentResponse(
+                result, proc.exit_code, session, None, usage, proc.stdout, proc.stderr
+            )
+
+        status = str(data.get("status", "")).upper()
+        if isinstance(data.get("structured_output"), dict):
+            return resp(parse_or_invalid(data["structured_output"]))
+        if status and status != "SUCCESS":
+            msg = str(data.get("error") or data.get("response") or status)[:500]
+            return resp(harness_result(classify_message(msg), f"antigravity: {msg}"))
+        denied = data.get("denied_actions") or []
+        if denied:
+            names = ", ".join(
+                str(d.get("display_name") or d.get("action")) for d in denied if isinstance(d, dict)
+            )
+            return resp(
+                harness_result(
+                    ResultStatus.FAILURE,
+                    f"antigravity stopped after a denied action ({names}) without a result",
+                )
+            )
+        reply = data.get("response")
+        return resp(parse_or_invalid(reply if isinstance(reply, str) else data))
