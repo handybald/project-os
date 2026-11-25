@@ -916,7 +916,9 @@ class Orchestrator:
         role = sdef.role or "developer"
         assignment = effective_agent(self.app.workspace, proj.config, role)
         adapter = get_adapter(assignment.provider)
-        if sdef.access == "write" or (wf.requires_worktree and cp.worktree):
+        # Every agent of a worktree workflow sees the same tree (the run branch), so the
+        # manager never plans against files the developer cannot see.
+        if sdef.access == "write" or wf.requires_worktree:
             cwd = await self._ensure_worktree(run, proj, pe, cp)
         else:
             cwd = proj.root

@@ -191,12 +191,20 @@ def test_rate_limit_uses_configured_fallback_once(
 
 
 def test_block_reason_is_specific(ctx: Ctx) -> None:
-    ctx.scenario({"implementation": [{"status": "blocked", "summary": "needs Flutter 3.44"}]})
+    # Developer reports blocked → the Manager evaluates (fast profile) and gives up.
+    ctx.scenario(
+        {
+            "implementation": [{"status": "blocked", "summary": "needs Flutter 3.44"}],
+            "evaluation": [{"status": "failure", "summary": "environment needs a human"}],
+        }
+    )
     orch = Orchestrator(ctx.app)
     rid = orch.create_run("demo", "fast", objective="Do it")
     assert go(orch, rid) == RunStatus.BLOCKED
+    tr = [(t["from_state"], t["outcome"]) for t in ctx.app.store.transitions(rid)]
+    assert ("implementation", "blocked") in tr and ("evaluation", "failure") in tr
     err = ctx.app.store.get_run(rid)["error"]
-    assert "implementation (developer via mock) → blocked: needs Flutter 3.44" in err
+    assert "evaluation (manager via mock) → failure: environment needs a human" in err
     assert "pos run demo --task" in err
 
 

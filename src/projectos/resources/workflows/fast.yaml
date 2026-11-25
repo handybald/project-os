@@ -23,7 +23,7 @@ states:
     access: write
     repair_target: true
     task_status: in_progress
-    transitions: {success: verification, decision_required: decision_gate, failure: evaluation, blocked: blocked}
+    transitions: {success: verification, decision_required: decision_gate, failure: evaluation, blocked: evaluation}
   verification:
     type: deterministic
     commands_from: [lint, typecheck, test]
