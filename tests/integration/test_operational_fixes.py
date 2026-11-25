@@ -120,7 +120,9 @@ def test_verification_side_effects_restored(ctx: Ctx) -> None:
     wt = Path(cp.worktree or "")
     assert (wt / "app.py").read_text() == "print('hi')\n"
     assert not (wt / "generated.txt").exists()
-    assert [ln[3:] for ln in git(wt, "status", "--short").splitlines()] == ["greet.py"]
+    from projectos.services import integration_service as integ
+
+    assert integ.changes(ctx.app, rid).files == ["greet.py"]
     assert any(v.get("restored") for v in cp.verification)
 
 

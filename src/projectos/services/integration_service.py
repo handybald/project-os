@@ -1,0 +1,341 @@
+"""Integration of finished run branches, and safe worktree cleanup.
+
+Merging is always an explicit human action. Safety checks before any merge:
+- the run's changes are unchanged since verification (worktree fingerprint + branch head),
+- the main checkout is on the target branch with no modified tracked files,
+- the merge has no conflicts (computed with `git merge-tree`, touching nothing),
+- the merge is a normal `git merge --no-ff` (never forced); on failure it is aborted.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from projectos.core.orchestrator import Orchestrator
+from projectos.core.task_manager import TaskManager
+from projectos.exceptions import ConflictError, GitError, NotFoundError, ValidationError
+from projectos.integrations import git
+from projectos.models.run import TERMINAL_RUN_STATUSES, Checkpoint, RunStatus
+from projectos.services.workspace_service import App, ProjectHandle
+
+
+def _run(app: App, run_id: str) -> tuple[dict[str, Any], Checkpoint, ProjectHandle]:
+    run = app.store.get_run(run_id)
+    return run, Checkpoint.model_validate_json(run["checkpoint"]), app.project(run["project"])
+
+
+def target_branch(proj: ProjectHandle) -> str:
+    return proj.config.git.base_branch or git.discover_base_branch(proj.root) or "main"
+
+
+@dataclass
+class Changes:
+    run_id: str
+    project: str
+    task_id: str | None
+    status: str
+    branch: str | None
+    target: str
+    worktree: str | None
+    files: list[str] = field(default_factory=list)
+    stat: str = ""
+    commits: list[str] = field(default_factory=list)
+    verification: list[str] = field(default_factory=list)
+    integration: str | None = None
+    pending_decision: str | None = None
+    modified_since_verification: bool = False
+    merged: bool = False
+
+
+def changes(app: App, run_id: str) -> Changes:
+    run, cp, proj = _run(app, run_id)
+    target = target_branch(proj)
+    ch = Changes(run_id, proj.id, run.get("task_id"), run["status"], cp.branch, target, cp.worktree)
+    if run.get("task_id"):
+        with contextlib.suppress(Exception):
+            ch.integration = TaskManager(proj).load(run["task_id"]).meta.integration
+    ch.pending_decision = cp.pending_decision_id
+    for v in cp.verification:
+        if v.get("skipped"):
+            ch.verification.append(f"SKIPPED: {v['skipped']}")
+        elif v.get("preexisting"):
+            ch.verification.append(f"{v['command']} → exit {v['exit_code']} (pre-existing)")
+        elif v.get("restored"):
+            continue
+        else:
+            ch.verification.append(f"{v['command']} → exit {v.get('exit_code')}")
+    if cp.worktree and cp.base_commit and Path(cp.worktree).exists():
+        wt = Path(cp.worktree)
+        ch.files = git.changed_files(wt, cp.base_commit)
+        ch.stat = git.git(wt, "diff", "--stat", cp.base_commit, check=False).strip()
+        ch.commits = git.git(
+            wt, "log", "--oneline", f"{cp.base_commit}..HEAD", check=False
+        ).splitlines()
+        info = cp.last_results.get("__integration__", {})
+        if info.get("fingerprint"):
+            ch.modified_since_verification = git.tree_fingerprint(wt) != info[
+                "fingerprint"
+            ] or git.head(wt) != info.get("head")
+    if cp.branch and git.branch_exists(proj.root, cp.branch):
+        ch.merged = git.is_ancestor(proj.root, cp.branch, target) and bool(ch.commits)
+    return ch
+
+
+def diff(app: App, run_id: str) -> str:
+    _, cp, _ = _run(app, run_id)
+    if not cp.worktree or not cp.base_commit or not Path(cp.worktree).exists():
+        raise NotFoundError(f"{run_id} has no worktree")
+    return git.diff(Path(cp.worktree), cp.base_commit, max_bytes=500_000)
+
+
+def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bool = True) -> str:
+    """Merge the run branch into its target branch after all safety checks."""
+    run, cp, proj = _run(app, run_id)
+    orch = Orchestrator(app)
+    if not cp.branch or not cp.worktree or not cp.base_commit:
+        raise ValidationError(f"{run_id} has no run branch to merge")
+    status = RunStatus(run["status"])
+    if status == RunStatus.AWAITING_APPROVAL and cp.pending_decision_id:
+        # `pos merge` is the explicit authorization: resolve the integration gate with it.
+        orch.resolve_decision(cp.pending_decision_id, "merge", actor=actor, channel=channel)
+        if finish:
+            _finish_run(app, run_id, orch)
+        run, cp, proj = _run(app, run_id)
+        status = RunStatus(run["status"])
+    task = TaskManager(proj).load(run["task_id"]) if run.get("task_id") else None
+    # After the gate the run only has its terminal step left (QUEUED until the executor runs it).
+    if status not in (RunStatus.COMPLETED, RunStatus.QUEUED) or (
+        task and task.meta.integration != "approved"
+    ):
+        raise ConflictError(
+            f"{run_id} is {status.value} (integration: "
+            f"{task.meta.integration if task else 'n/a'}); only approved runs can be merged"
+        )
+    if not cp.branch or not cp.worktree:
+        raise ValidationError(f"{run_id} has no run branch to merge")
+    branch = cp.branch
+    wt = Path(cp.worktree)
+    info = cp.last_results.get("__integration__", {})
+    if not info.get("fingerprint"):
+        raise ValidationError(f"{run_id} has no verified snapshot; re-run the task")
+    if git.tree_fingerprint(wt) != info["fingerprint"] or git.head(wt) != info.get("head"):
+        raise ConflictError(
+            f"{run_id} changed after verification; re-run verification "
+            f"(`pos run {proj.id} --task {run.get('task_id')}`)"
+        )
+    # Commit verified-but-uncommitted changes (merge authorization covers the run branch).
+    if not git.is_clean(wt):
+        sha = git.commit_all(
+            wt,
+            f"{run.get('task_id') or run_id}: {run['objective'][:60]}"
+            f"\n\nPrepared by Project OS run {run_id}.",
+        )
+        app.store.audit(
+            actor=actor,
+            channel=channel,
+            action="git.commit",
+            target=cp.branch,
+            allowed=True,
+            detail={"sha": sha},
+        )
+        info["head"] = git.head(wt)  # same verified tree, now committed
+        cp.last_results["__integration__"] = info
+        app.store.update_run(run_id, checkpoint=cp)
+    target = target_branch(proj)
+    root = proj.root
+    current = git.current_branch(root)
+    if current != target:
+        raise ConflictError(
+            f"{proj.root} is on {current!r}, not {target!r}; check out {target} "
+            f"yourself (Project OS does not switch your branches)"
+        )
+    dirty = git.tracked_changes(root)
+    if dirty:
+        raise ConflictError(
+            "main checkout has uncommitted changes to tracked files: "
+            + ", ".join(dirty[:8])
+            + "; commit or stash them yourself first"
+        )
+    if git.is_ancestor(root, branch, target):
+        _mark(app, proj, run, "merged")
+        return f"{branch} is already merged into {target}"
+    conflicts = git.merge_conflicts(root, target, branch)
+    if conflicts:
+        raise ConflictError(
+            f"merging {branch} into {target} would conflict: " + ", ".join(conflicts[:10])
+        )
+    msg = (
+        f"Merge {branch} ({run.get('task_id') or run_id})\n\n"
+        f"Approved by {actor}; Project OS run {run_id}."
+    )
+    try:
+        git.git(root, "merge", "--no-ff", "--no-edit", "-m", msg, branch, timeout=300)
+    except GitError as exc:
+        with contextlib.suppress(GitError):
+            git.git(root, "merge", "--abort")
+        raise ConflictError(f"merge failed and was aborted: {exc}") from exc
+    sha = git.head(root)
+    app.store.audit(
+        actor=actor,
+        channel=channel,
+        action="git.merge",
+        target=f"{branch}->{target}",
+        allowed=True,
+        detail={"sha": sha, "run": run_id},
+    )
+    _mark(app, proj, run, "merged")
+    return f"merged {branch} into {target} ({sha[:10]}); not pushed"
+
+
+def reject(
+    app: App,
+    run_id: str,
+    *,
+    actor: str,
+    channel: str = "cli",
+    note: str | None = None,
+    finish: bool = True,
+) -> str:
+    run, cp, _proj = _run(app, run_id)
+    if run["status"] != RunStatus.AWAITING_APPROVAL.value or not cp.pending_decision_id:
+        raise ConflictError(f"{run_id} is {run['status']}; nothing to reject")
+    Orchestrator(app).resolve_decision(
+        cp.pending_decision_id, "reject", actor=actor, channel=channel, note=note
+    )
+    if finish:
+        _finish_run(app, run_id, Orchestrator(app))
+    return f"{run_id}: integration rejected; branch {cp.branch} kept"
+
+
+def _finish_run(app: App, run_id: str, orch: Orchestrator, timeout: float = 60) -> None:
+    """Let the run reach its terminal state after a gate (daemon or in-process)."""
+    import time
+
+    from projectos.services import run_service
+
+    mode, _ = run_service.dispatch(app, run_id, detach=False, orch=orch)
+    if mode == "foreground":
+        return
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if RunStatus(app.store.get_run(run_id)["status"]) in TERMINAL_RUN_STATUSES:
+            return
+        time.sleep(0.5)
+
+
+def _mark(app: App, proj: ProjectHandle, run: dict[str, Any], state: str) -> None:
+    if run.get("task_id"):
+        tm = TaskManager(proj)
+        t = tm.load(run["task_id"])
+        t.meta.integration = state  # type: ignore[assignment]
+        tm.save(t)
+
+
+# ------------------------------------------------------------------ worktrees
+
+
+@dataclass
+class WorktreeInfo:
+    run_id: str
+    project: str
+    path: str
+    branch: str | None
+    run_status: str
+    exists: bool
+    dirty: bool = False
+    commits: int = 0
+    merged: bool = False
+    removable: bool = False
+    reason: str = ""
+
+
+def worktrees(app: App) -> list[WorktreeInfo]:
+    out: list[WorktreeInfo] = []
+    for run in app.store.list_runs(limit=1000):
+        cp = Checkpoint.model_validate_json(run["checkpoint"])
+        if not cp.worktree:
+            continue
+        wt = Path(cp.worktree)
+        info = WorktreeInfo(
+            run["id"], run["project"], str(wt), cp.branch, run["status"], wt.exists()
+        )
+        if not info.exists:
+            info.reason = "already removed"
+            out.append(info)
+            continue
+        try:
+            proj = app.project(run["project"])
+            info.dirty = not git.is_clean(wt)
+            if cp.base_commit:
+                info.commits = len(
+                    git.git(
+                        wt, "log", "--oneline", f"{cp.base_commit}..HEAD", check=False
+                    ).splitlines()
+                )
+            if cp.branch and info.commits:
+                info.merged = git.is_ancestor(proj.root, cp.branch, target_branch(proj))
+        except Exception as exc:  # unreadable worktree: never removable automatically
+            info.reason = f"cannot inspect: {exc}"
+            out.append(info)
+            continue
+        terminal = RunStatus(run["status"]) in TERMINAL_RUN_STATUSES
+        if not terminal:
+            info.reason = "run is active/paused/awaiting a decision"
+        elif info.dirty:
+            info.reason = "uncommitted changes (use --include-uncommitted to remove)"
+        else:
+            info.removable = True
+            info.reason = (
+                "merged"
+                if info.merged
+                else "committed work stays on its branch"
+                if info.commits
+                else "no changes"
+            )
+        out.append(info)
+    return out
+
+
+def cleanup(
+    app: App, *, apply: bool, include_uncommitted: bool = False, delete_merged_branches: bool = True
+) -> list[str]:
+    actions: list[str] = []
+    for w in worktrees(app):
+        if not w.exists:
+            continue
+        allowed = w.removable or (
+            include_uncommitted
+            and RunStatus(w.run_status) in TERMINAL_RUN_STATUSES
+            and w.reason.startswith("uncommitted")
+        )
+        if not allowed:
+            actions.append(f"keep {w.run_id}: {w.reason}")
+            continue
+        verb = "remove" if apply else "would remove"
+        actions.append(f"{verb} {w.run_id} worktree ({w.reason})")
+        if w.merged and w.branch and delete_merged_branches:
+            actions.append(f"{'delete' if apply else 'would delete'} merged branch {w.branch}")
+        if not apply:
+            continue
+        proj = app.project(w.project)
+        try:
+            git.remove_worktree(proj.root, Path(w.path), force=include_uncommitted and w.dirty)
+        except GitError as exc:
+            actions.append(f"  failed: {exc}")
+            continue
+        if w.merged and w.branch and delete_merged_branches:
+            # -d (not -D): git refuses unless the branch is fully merged.
+            with contextlib.suppress(GitError):
+                git.git(proj.root, "branch", "-d", w.branch)
+    if apply:
+        for pid in app.project_ids():
+            with contextlib.suppress(Exception):
+                git.git(app.project(pid).root, "worktree", "prune")
+        base = app.paths.worktrees_dir
+        for d in base.glob("*/baseline-*") if base.exists() else []:
+            shutil.rmtree(d, ignore_errors=True)
+    return actions

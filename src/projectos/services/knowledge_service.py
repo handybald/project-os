@@ -37,7 +37,7 @@ from projectos.core.task_manager import TaskManager
 from projectos.exceptions import NotFoundError, PathSecurityError, ValidationError
 from projectos.integrations import git
 from projectos.models.result import ResultStatus, result_json_schema
-from projectos.security import safe_join
+from projectos.security import SECRET_PATTERNS, safe_join
 from projectos.services.workspace_service import App, ProjectHandle
 from projectos.storage.markdown import atomic_write
 
@@ -145,18 +145,7 @@ CODE_EXT = {
 }
 MAX_DOC_BYTES = 2_000_000
 EXCERPT_CHARS = 1800
-SECRET_RES = [
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
-    re.compile(
-        r"(?i)\b(api[_-]?key|secret|password|passwd|private[_-]?key|auth[_-]?token)"
-        r"\s*[:=]\s*['\"]?[A-Za-z0-9/+_.-]{12,}"
-    ),
-]
+SECRET_RES = SECRET_PATTERNS
 AI_SESSION_RE = re.compile(
     r"(?i)(claude|chatgpt|gpt|codex|gemini|copilot|cursor|prompt|session|"
     r"conversation|chat[_-]?log|ai[_-])"

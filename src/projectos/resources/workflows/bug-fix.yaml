@@ -58,9 +58,11 @@ states:
   awaiting_approval:
     type: human_gate
     gate: approval
-    transitions: {approved: completed, rejected: blocked}
+    description: Integration approval. The task is already done (implemented and verified).
+    transitions: {approved: completed, rejected: rejected}
   completed: {type: terminal, result: completed}
   blocked: {type: terminal, result: blocked}
+  rejected: {type: terminal, result: cancelled, description: Integration rejected by a human.}
 
 limits:
   max_agent_calls: 20

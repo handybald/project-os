@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import subprocess
 from dataclasses import dataclass
@@ -158,3 +159,93 @@ def commit_all(worktree: Path, message: str) -> str | None:
         message,
     )
     return head(worktree)
+
+
+def tree_fingerprint(worktree: Path) -> str:
+    """Tree id of the worktree's full content (tracked + untracked, honoring .gitignore),
+    computed with a temporary index so the real index is untouched."""
+    import os
+    import tempfile
+
+    fd, idx = tempfile.mkstemp(prefix="pos-index-")
+    os.close(fd)
+    os.unlink(idx)
+    env = _env()
+    env["GIT_INDEX_FILE"] = idx
+    try:
+        for args in (["read-tree", "HEAD"], ["add", "-A"], ["write-tree"]):
+            proc = subprocess.run(
+                ["git", *args], cwd=worktree, capture_output=True, text=True, env=env, timeout=120
+            )
+            if proc.returncode != 0:
+                raise GitError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+        return proc.stdout.strip()
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(idx)
+
+
+def is_clean(path: Path) -> bool:
+    return not status(path).dirty
+
+
+def tracked_changes(path: Path) -> list[str]:
+    """Modified/staged tracked files (untracked files excluded)."""
+    out = git(path, "status", "--porcelain=v1", "--untracked-files=no")
+    return [ln[3:] for ln in out.splitlines() if ln.strip()]
+
+
+def is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+    proc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        env=_env(),
+    )
+    return proc.returncode == 0
+
+
+def merge_conflicts(repo: Path, target: str, branch: str) -> list[str]:
+    """Conflicting paths of merging `branch` into `target`, computed without touching any
+    working tree (git merge-tree --write-tree)."""
+    proc = subprocess.run(
+        ["git", "merge-tree", "--write-tree", "--name-only", target, branch],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        env=_env(),
+        timeout=120,
+    )
+    if proc.returncode == 0:
+        return []
+    if proc.returncode == 1:
+        lines = proc.stdout.splitlines()[1:]
+        files = []
+        for ln in lines:
+            if not ln.strip():
+                break
+            files.append(ln.strip())
+        return files or ["(conflict)"]
+    raise GitError(f"merge-tree failed: {proc.stderr.strip()}")
+
+
+def rev(repo: Path, ref: str) -> str:
+    return git(repo, "rev-parse", "--verify", ref).strip()
+
+
+def worktree_list(repo: Path) -> list[dict[str, str]]:
+    out = git(repo, "worktree", "list", "--porcelain")
+    items: list[dict[str, str]] = []
+    cur: dict[str, str] = {}
+    for ln in out.splitlines():
+        if not ln.strip():
+            if cur:
+                items.append(cur)
+            cur = {}
+            continue
+        key, _, val = ln.partition(" ")
+        cur[key] = val
+    if cur:
+        items.append(cur)
+    return items

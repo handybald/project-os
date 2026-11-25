@@ -96,6 +96,9 @@ class WorkflowDef(BaseModel):
     # (e.g. planning-only workflows).
     completes_task: bool = True
     requires_worktree: bool = False
+    # Commit accepted changes on the isolated run branch by default (project config may
+    # explicitly disable it with execution.allow_local_commits: false).
+    local_commits: bool = False
 
     @model_validator(mode="after")
     def _complete(self) -> WorkflowDef:

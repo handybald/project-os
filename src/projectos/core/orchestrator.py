@@ -21,6 +21,7 @@ import signal
 import subprocess
 import time
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
@@ -58,7 +59,7 @@ from projectos.models.result import AgentResult, ResultStatus, result_json_schem
 from projectos.models.run import TERMINAL_RUN_STATUSES, Checkpoint, RunStatus
 from projectos.models.task import Task, TaskStatus
 from projectos.models.workflow import RETURN, StateDef, WorkflowDef
-from projectos.security import redact, safe_join
+from projectos.security import find_secrets, redact, safe_join
 from projectos.services.workspace_service import App, ProjectHandle
 from projectos.storage.markdown import atomic_write
 
@@ -118,15 +119,15 @@ _LINECOL = re.compile(r":\d+(:\d+)?")
 _TEST_PREFIX = re.compile(r"^\d\d:\d\d \+\d+(?: ~\d+)?(?: -\d+)?: ")
 
 
-def _norm_diags(text: str, root: str) -> set[str]:
+def _norm_diags(text: str, root: str) -> list[str]:
     """Diagnostic lines normalized for comparison across checkouts (paths, line numbers,
-    test counters removed)."""
-    out = set()
+    test counters removed). Duplicates are kept so a worsened failure is detected."""
+    out: list[str] = []
     for ln in text.splitlines():
         if not _DIAG_RE.search(ln) or ln.lstrip().startswith("info"):
             continue
         ln = _TEST_PREFIX.sub("", ln.replace(root + "/", "").replace(root, "")).strip()
-        out.add(_LINECOL.sub("", ln))
+        out.append(_LINECOL.sub("", ln))
     return out
 
 
@@ -507,6 +508,13 @@ class Orchestrator:
         if outcome == "rejected":
             who = ", ".join(f"{s.id} → {s.resolved_option} by {s.resolved_by}" for s in statuses)
             cp.block_reason = f"stopped at {cp.state} by human decision ({who})"
+        if gate.gate == "approval" and run.get("task_id"):
+            with contextlib.suppress(Exception):
+                tm = TaskManager(proj)
+                t = tm.load(run["task_id"])
+                if t.meta.integration is not None or t.meta.status == TaskStatus.DONE:
+                    t.meta.integration = "rejected" if outcome == "rejected" else "approved"
+                    tm.save(t)
         cp.state = target
         cp.pending_decision_id = None
         cp.gate_return_state = None
@@ -625,7 +633,7 @@ class Orchestrator:
                 elif sdef.type == "policy":
                     outcome, note = self._policy_state(run, proj, pe, cp, state_name)
                 elif sdef.type == "action":
-                    outcome, note = self._action_state(run, proj, pe, cp, sdef)
+                    outcome, note = self._action_state(run, proj, pe, cp, sdef, wf)
                 else:  # pragma: no cover - schema prevents this
                     raise ValidationError(f"unknown state type {sdef.type}")
             except (GitError, PolicyViolation) as exc:
@@ -701,7 +709,14 @@ class Orchestrator:
                 d = self._approval_request(run, cp, proj)
                 cp.pending_decision_id = d.id
             self.store.update_run(run_id, status=RunStatus.AWAITING_APPROVAL, checkpoint=cp)
-            self._set_task(proj, run.get("task_id"), TaskStatus.AWAITING_APPROVAL)
+            task_done = False
+            if run.get("task_id"):
+                with contextlib.suppress(Exception):
+                    task_done = (
+                        TaskManager(proj).load(run["task_id"]).meta.status == TaskStatus.DONE
+                    )
+            if not task_done:
+                self._set_task(proj, run.get("task_id"), TaskStatus.AWAITING_APPROVAL)
             self._emit(
                 "approval.required",
                 run,
@@ -767,21 +782,26 @@ class Orchestrator:
             kind="approval",
             run_id=run["id"],
             task_id=run.get("task_id"),
-            question=f"Approve the result of {run['id']} "
-            f"({run.get('task_id') or run['workflow']})?",
+            question=f"Integrate {run.get('task_id') or run['id']} ({run['id']}) into "
+            f"{self._target_branch(proj)}?",
             context="\n".join(lines),
             options=[
                 DecisionOption(
+                    id="merge",
+                    label="Approve and merge now",
+                    consequences="Merges the run branch into the target branch (checks: clean "
+                    "checkout on the target, no conflicts, no changes since verification).",
+                ),
+                DecisionOption(
                     id="approve",
-                    label="Approve and mark the task done",
-                    consequences="Task becomes done; the branch is left for you "
-                    "to merge (Project OS never merges).",
+                    label="Approve, merge later",
+                    consequences="Marks integration approved; merge with `pos merge RUN`.",
                 ),
                 DecisionOption(
                     id="reject",
-                    label="Reject",
+                    label="Reject the change",
                     outcome="reject",
-                    consequences="Run ends blocked; worktree kept for inspection.",
+                    consequences="Not integrated; task returns to ready; branch kept.",
                 ),
             ],
             recommendation="approve" if not cp.unverified else None,
@@ -789,6 +809,10 @@ class Orchestrator:
             scope=f"run:{run['id']}:approval",
             ttl_hours=self.app.workspace.telegram.decision_ttl_hours,
         )
+
+    @staticmethod
+    def _target_branch(proj: ProjectHandle) -> str:
+        return proj.config.git.base_branch or git.discover_base_branch(proj.root) or "main"
 
     # ------------------------------------------------------------------ terminal
     def _terminal(
@@ -1445,7 +1469,9 @@ class Orchestrator:
         per (base commit, command)."""
         assert cp.base_commit and cp.worktree
         key = hashlib.sha256(json.dumps(argv).encode()).hexdigest()[:12]
-        cache = self.app.paths.state_dir / "baselines" / proj.id / cp.base_commit / f"{key}.json"
+        cache = (
+            self.app.paths.state_dir / "baselines" / "v2" / proj.id / cp.base_commit / f"{key}.json"
+        )
         if cache.exists():
             base = json.loads(cache.read_text(encoding="utf-8"))
         else:
@@ -1476,8 +1502,8 @@ class Orchestrator:
             cache.write_text(json.dumps(base), encoding="utf-8")
         if base.get("exit_code") in (0, None):
             return None
-        new = _norm_diags(output, str(cp.worktree)) - set(base.get("diag", []))
-        if new:
+        new = Counter(_norm_diags(output, str(cp.worktree))) - Counter(base.get("diag", []))
+        if new:  # new or more frequent diagnostics: a regression, not pre-existing
             return None
         return (
             f"pre-existing failure: also fails on base {cp.base_commit[:10]} with the same "
@@ -1570,6 +1596,7 @@ class Orchestrator:
         pe: PolicyEngine,
         cp: Checkpoint,
         sdef: StateDef,
+        wf: WorkflowDef | None = None,
     ) -> tuple[str, str]:
         if sdef.action == "write_report":
             details = ""
@@ -1601,10 +1628,22 @@ class Orchestrator:
             return "success", "report written"
         # prepare_integration
         info: dict[str, Any] = {}
+        explicit = proj.config.execution.allow_local_commits
+        may_commit = (
+            explicit if explicit is not None else (bool(wf and wf.local_commits) or pe.can_commit())
+        )
         if cp.worktree and cp.base_commit:
             wt = Path(cp.worktree)
             info["changed_files"] = git.changed_files(wt, cp.base_commit)
-            if pe.can_commit() and info["changed_files"]:
+            if info["changed_files"]:
+                diff_text = git.diff(wt, cp.base_commit, max_bytes=2_000_000)
+                hits = find_secrets(diff_text)
+                if hits:
+                    return "__blocked__", (
+                        "possible secret in the change set; not committing. Inspect the worktree "
+                        f"{wt} (patterns: {', '.join(hits)})"
+                    )
+            if may_commit and info["changed_files"]:
                 sha = git.commit_all(
                     wt,
                     f"{run.get('task_id') or run['id']}: "
@@ -1620,9 +1659,28 @@ class Orchestrator:
                     allowed=True,
                     detail={"sha": sha},
                 )
+        if cp.worktree:
+            wt = Path(cp.worktree)
+            info["fingerprint"] = git.tree_fingerprint(wt)
+            info["head"] = git.head(wt)
         cp.last_results["__integration__"] = info
         if run.get("task_id"):
             self._write_verification(run, cp, proj)
+            if wf is None or wf.completes_task:
+                # Implemented and verified: the task is done; integration is separate.
+                tm = TaskManager(proj)
+                with contextlib.suppress(Exception):
+                    tm.transition(
+                        run["task_id"],
+                        TaskStatus.DONE,
+                        force=True,
+                        integration="pending" if info.get("changed_files") else None,
+                    )
+                    self._emit(
+                        "task.completed",
+                        run,
+                        f"{run['task_id']} implemented and verified; integration pending",
+                    )
             handoff = (
                 f"# Handoff — {run['task_id']}\n\nRun: {run['id']}\n\nBranch: "
                 f"`{cp.branch}`\n\nWorktree: `{cp.worktree}`\n\nChanged files:\n"
@@ -1630,10 +1688,13 @@ class Orchestrator:
                 + (
                     f"\n\nLocal commit: `{info['commit']}`"
                     if info.get("commit")
-                    else "\n\nChanges are uncommitted in the worktree (allow_local_commits is "
-                    "false)."
+                    else "\n\nChanges are uncommitted in the worktree (local commits disabled)."
                 )
-                + "\n\nMerging is a human action. Project OS never pushes or merges.\n"
+                + "\n\nIntegration needs explicit approval: `pos changes "
+                + run["id"]
+                + "`, then `pos merge "
+                + run["id"]
+                + "`. Project OS never pushes.\n"
             )
             TaskManager(proj).write_artifact(run["task_id"], "handoff.md", handoff)
         return "success", "integration prepared"

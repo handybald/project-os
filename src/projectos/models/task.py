@@ -83,6 +83,9 @@ class TaskMeta(BaseModel):
     branch: str | None = None
     run_id: str | None = None
     milestone: str | None = None
+    # Integration of the implemented change into the target branch (separate from `status`):
+    # pending → approved → merged, or rejected.
+    integration: Literal["pending", "approved", "merged", "rejected"] | None = None
 
     @field_validator("id")
     @classmethod

@@ -1,0 +1,212 @@
+"""Integration approval, merge safety, auto-commits, cleanup, and verification safety."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+
+import pytest
+
+from projectos.core.orchestrator import Orchestrator
+from projectos.core.task_manager import TaskManager
+from projectos.exceptions import ConflictError
+from projectos.models.run import RunStatus
+from projectos.models.task import TaskStatus
+from projectos.services import integration_service as integ
+from tests.conftest import Ctx, git
+
+GOOD = "def greet():\n    return 'hello'\n"
+
+
+def finished_run(ctx: Ctx, files: dict[str, str] | None = None) -> str:
+    ctx.scenario(
+        {
+            "implementation": [
+                {"status": "success", "summary": "done", "write_files": files or {"greet.py": GOOD}}
+            ]
+        }
+    )
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Add greet")
+    assert asyncio.run(orch.execute(rid)) == RunStatus.AWAITING_APPROVAL
+    return rid
+
+
+def task_of(ctx: Ctx, rid: str):  # type: ignore[no-untyped-def]
+    return TaskManager(ctx.project).load(ctx.app.store.get_run(rid)["task_id"])
+
+
+def test_fast_run_commits_on_run_branch_and_task_is_done(ctx: Ctx) -> None:
+    (ctx.repo / "user_wip.txt").write_text("mine\n")
+    rid = finished_run(ctx)
+    t = task_of(ctx, rid)
+    assert t.meta.status == TaskStatus.DONE and t.meta.integration == "pending"
+    ch = integ.changes(ctx.app, rid)
+    assert ch.files == ["greet.py"] and len(ch.commits) == 1
+    wt = Path(ch.worktree or "")
+    assert git(wt, "status", "--porcelain").strip() == ""
+    assert git(wt, "log", "-1", "--name-only", "--format=").split() == ["greet.py"]
+    assert git(ctx.repo, "rev-parse", "HEAD") != git(wt, "rev-parse", "HEAD")
+    assert (ctx.repo / "user_wip.txt").read_text() == "mine\n"  # user work untouched
+
+
+def test_merge_happy_path(ctx: Ctx) -> None:
+    rid = finished_run(ctx)
+    msg = integ.merge(ctx.app, rid, actor="t")
+    assert "merged" in msg and (ctx.repo / "greet.py").read_text() == GOOD
+    assert task_of(ctx, rid).meta.integration == "merged"
+    assert ctx.app.store.get_run(rid)["status"] == "completed"
+    assert integ.changes(ctx.app, rid).merged
+    assert any(a["action"] == "git.merge" for a in ctx.app.store.audit_log())
+
+
+def test_merge_refuses_dirty_checkout_wrong_branch_and_conflicts(ctx: Ctx) -> None:
+    rid = finished_run(ctx)
+    orch = Orchestrator(ctx.app)
+    d = next(x for x in orch.decisions.pending() if x.run_id == rid)
+    orch.resolve_decision(d.id, "approve", actor="t")
+    asyncio.run(orch.execute(rid))
+    assert task_of(ctx, rid).meta.integration == "approved"
+    (ctx.repo / "app.py").write_text("print('user edit')\n")  # tracked change
+    with pytest.raises(ConflictError, match="uncommitted changes"):
+        integ.merge(ctx.app, rid, actor="t")
+    assert (ctx.repo / "app.py").read_text() == "print('user edit')\n"
+    git(ctx.repo, "checkout", "-q", "--", "app.py")
+    git(ctx.repo, "checkout", "-q", "-b", "other")
+    with pytest.raises(ConflictError, match="not 'main'"):
+        integ.merge(ctx.app, rid, actor="t")
+    git(ctx.repo, "checkout", "-q", "main")
+    (ctx.repo / "greet.py").write_text("def greet():\n    return 'conflict'\n")
+    git(ctx.repo, "add", "greet.py")
+    git(ctx.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "conflict")
+    head = git(ctx.repo, "rev-parse", "HEAD")
+    with pytest.raises(ConflictError, match="would conflict"):
+        integ.merge(ctx.app, rid, actor="t")
+    assert git(ctx.repo, "rev-parse", "HEAD") == head  # nothing merged, tree untouched
+    assert git(ctx.repo, "status", "--porcelain", "--untracked-files=no").strip() == ""
+
+
+def test_merge_refuses_changes_after_verification(ctx: Ctx) -> None:
+    rid = finished_run(ctx)
+    wt = Path(integ.changes(ctx.app, rid).worktree or "")
+    (wt / "greet.py").write_text("tampered\n")
+    with pytest.raises(ConflictError, match="changed after verification"):
+        integ.merge(ctx.app, rid, actor="t")
+
+
+def test_reject_returns_task_to_ready_and_keeps_branch(ctx: Ctx) -> None:
+    rid = finished_run(ctx)
+    integ.reject(ctx.app, rid, actor="t")
+    t = task_of(ctx, rid)
+    assert t.meta.status == TaskStatus.READY and t.meta.integration == "rejected"
+    assert ctx.app.store.get_run(rid)["status"] == "cancelled"
+    ch = integ.changes(ctx.app, rid)
+    assert git(ctx.repo, "branch", "--list", ch.branch or "").strip()
+
+
+def test_secret_in_change_blocks_commit(ctx: Ctx) -> None:
+    ctx.scenario(
+        {
+            "implementation": [
+                {
+                    "status": "success",
+                    "summary": "x",
+                    "write_files": {"cfg.py": "API_KEY = 'sk-abcdefghijklmnopqrstuvwxyz123'\n"},
+                }
+            ]
+        }
+    )
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Add config")
+    assert asyncio.run(orch.execute(rid)) == RunStatus.BLOCKED
+    err = ctx.app.store.get_run(rid)["error"]
+    assert "possible secret" in err and "sk-abc" not in err
+
+
+def test_cleanup_keeps_active_and_dirty_removes_finished(ctx: Ctx) -> None:
+    rid_merged = finished_run(ctx)
+    integ.merge(ctx.app, rid_merged, actor="t")
+    orch = Orchestrator(ctx.app)
+    ctx.scenario(
+        {
+            "implementation": [
+                {"status": "success", "summary": "x", "write_files": {"other.py": "x = 1\n"}}
+            ]
+        }
+    )
+    rid_waiting = orch.create_run("demo", "fast", objective="Add other")
+    asyncio.run(orch.execute(rid_waiting))
+    dry = integ.cleanup(ctx.app, apply=False)
+    assert any(rid_merged in a and "would remove" in a for a in dry)
+    assert any(rid_waiting in a and a.startswith("keep") for a in dry)
+    ch = integ.changes(ctx.app, rid_merged)
+    assert Path(ch.worktree or "").exists()  # dry run removed nothing
+    integ.cleanup(ctx.app, apply=True)
+    assert not Path(ch.worktree or "").exists()
+    assert not git(ctx.repo, "branch", "--list", ch.branch or "").strip()  # merged → deleted
+    assert Path(integ.changes(ctx.app, rid_waiting).worktree or "").exists()
+
+
+def test_cleanup_never_removes_uncommitted_without_flag(ctx: Ctx) -> None:
+    rid = finished_run(ctx)
+    integ.reject(ctx.app, rid, actor="t")
+    wt = Path(integ.changes(ctx.app, rid).worktree or "")
+    (wt / "scratch.py").write_text("unsaved\n")
+    integ.cleanup(ctx.app, apply=True)
+    assert wt.exists()
+    integ.cleanup(ctx.app, apply=True, include_uncommitted=True)
+    assert not wt.exists()
+
+
+def test_restore_keeps_intentional_change_to_tool_touched_file(ctx: Ctx) -> None:
+    # Developer intentionally edits app.py; the "tool" rewrites app.py and a lockfile.
+    tool = (
+        "import pathlib; pathlib.Path('app.py').write_text('tool output\\n');"
+        "pathlib.Path('README.md').write_text('regenerated\\n')"
+    )
+    ctx.configure(test_commands=[[sys.executable, "-c", tool]])
+    ctx.scenario(
+        {
+            "implementation": [
+                {
+                    "status": "success",
+                    "summary": "x",
+                    "write_files": {"app.py": "print('intended')\n"},
+                }
+            ]
+        }
+    )
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Change app")
+    asyncio.run(orch.execute(rid))
+    wt = Path(integ.changes(ctx.app, rid).worktree or "")
+    assert (wt / "app.py").read_text() == "print('intended')\n"
+    assert (wt / "README.md").read_text() == "# demo\n"
+
+
+def test_worsened_preexisting_failure_is_a_regression(ctx: Ctx) -> None:
+    (ctx.repo / "app.py").write_text("print('hi')  # legacy\n")
+    git(ctx.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qam", "legacy")
+    lint = (
+        "import pathlib,sys\nbad=['error: legacy marker' for p in pathlib.Path('.')"
+        ".glob('*.py') for l in p.read_text().splitlines() if 'legacy' in l]"
+        "\nprint('\\n'.join(bad)); sys.exit(1 if bad else 0)"
+    )
+    ctx.configure(lint_commands=[[sys.executable, "-c", lint]])
+    # same message, but now twice: worse than the base
+    ctx.scenario(
+        {
+            "implementation": [
+                {"status": "success", "summary": "x", "write_files": {"more.py": "# legacy\n"}}
+            ],
+            "evaluation": [{"status": "review_approved", "summary": "fine"}],
+        }
+    )
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="More")
+    asyncio.run(orch.execute(rid))
+    cp = ctx.app.store.run_checkpoint(rid)
+    entry = next(v for v in cp.verification if str(v.get("command", "")).startswith(sys.executable))
+    assert "preexisting" not in entry
+    assert not any(t["outcome"] == "review_approved" for t in ctx.app.store.transitions(rid))

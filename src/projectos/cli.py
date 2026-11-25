@@ -1015,6 +1015,10 @@ def decision_show(decision_id: str, as_json: bool = typer.Option(False, "--json"
         console.print(f"resolved: {d.resolved_option} by {d.resolved_by} at {d.resolved_at}")
 
 
+def _actor() -> str:
+    return f"local:{os.environ.get('USER', '?')}"
+
+
 @app.command()
 def decide(
     decision_id: str,
@@ -1024,12 +1028,21 @@ def decide(
         False, "--no-continue", help="Record only; do not continue the run here."
     ),
 ) -> None:
-    """Resolve a decision or approval; the run continues from the recorded state."""
+    """Resolve a decision or integration approval; the run continues from the recorded state.
+
+    For integration approvals: `merge` (approve + merge now), `approve` (merge later), `reject`."""
+    from projectos.services import integration_service as integ
+
     a = get_app()
+    d = Orchestrator(a).decisions.get(decision_id)
+    if d.kind == "approval" and d.run_id and option == "merge":
+        console.print(integ.merge(a, d.run_id, actor=_actor()))
+        return
+    if d.kind == "approval" and d.run_id and option == "reject":
+        console.print(integ.reject(a, d.run_id, actor=_actor(), note=note))
+        return
     orch = Orchestrator(a)
-    d = orch.resolve_decision(
-        decision_id, option, actor=f"local:{os.environ.get('USER', '?')}", channel="cli", note=note
-    )
+    d = orch.resolve_decision(decision_id, option, actor=_actor(), channel="cli", note=note)
     console.print(f"{d.id} resolved: {option}")
     if d.run_id and not no_continue:
         run = a.store.get_run(d.run_id)
@@ -1043,8 +1056,138 @@ def decide(
 
 @app.command()
 def approve(decision_id: str, note: str | None = typer.Option(None, "--note")) -> None:
-    """Approve an approval request (same as `pos decide ID --option approve`)."""
+    """Approve a decision/integration without merging (`pos merge RUN` merges later)."""
     decide(decision_id, option="approve", note=note, no_continue=False)
+
+
+# =============================================================== integration
+@app.command()
+def changes(
+    run_id: str | None = typer.Argument(None, help="Run id; omit to list runs to integrate."),
+    show_diff: bool = typer.Option(False, "--diff", help="Print the full diff."),
+) -> None:
+    """Inspect completed changes: files, diff summary, commits, verification, integration."""
+    from projectos.services import integration_service as integ
+
+    a = get_app()
+    if run_id is None:
+        rows = [
+            r
+            for r in a.store.list_runs(limit=200)
+            if r["status"] == RunStatus.AWAITING_APPROVAL.value
+            or (r["status"] == RunStatus.COMPLETED.value and r.get("task_id"))
+        ]
+        shown = 0
+        for r in rows:
+            ch = integ.changes(a, r["id"])
+            if ch.merged or not ch.files:
+                continue
+            shown += 1
+            console.print(
+                f"{ch.run_id} {ch.project} {ch.task_id or ''} · {len(ch.files)} file(s) · "
+                f"integration: {ch.integration or ch.status} · branch {ch.branch}"
+            )
+        if not shown:
+            console.print("no unmerged completed changes")
+        return
+    ch = integ.changes(a, run_id)
+    console.print(
+        f"[bold]{ch.run_id}[/bold] {ch.project} · task {ch.task_id or '—'} · run {ch.status} · "
+        f"integration [bold]{ch.integration or '—'}[/bold]"
+        + (" · [green]merged[/green]" if ch.merged else "")
+    )
+    console.print(f"branch {ch.branch} → target {ch.target}")
+    if ch.modified_since_verification:
+        console.print("[red]worktree changed after verification — merge will be refused[/red]")
+    console.print("\n[bold]Commits[/bold]")
+    console.print("\n".join("  " + c for c in ch.commits) or "  (uncommitted)", markup=False)
+    console.print("\n[bold]Diff summary[/bold]")
+    console.print(ch.stat or "  (no changes)", markup=False)
+    console.print("\n[bold]Verification[/bold]")
+    console.print("\n".join("  " + v for v in ch.verification) or "  none", markup=False)
+    if ch.pending_decision:
+        console.print(
+            f"\nmerge: pos merge {run_id} · approve only: pos approve {ch.pending_decision} · "
+            f"reject: pos reject {run_id}"
+        )
+    elif ch.integration == "approved" and not ch.merged:
+        console.print(f"\nmerge: pos merge {run_id}")
+    if show_diff:
+        console.print(integ.diff(a, run_id), markup=False)
+
+
+@app.command()
+def merge(run_id: str) -> None:
+    """Merge an approved (or awaiting) run branch into the target branch. Never pushes.
+
+    Refuses on conflicts, a dirty main checkout, a checkout on another branch, or changes made
+    after verification."""
+    from projectos.services import integration_service as integ
+
+    console.print(integ.merge(get_app(), run_id, actor=_actor()))
+
+
+@app.command()
+def reject(run_id: str, note: str | None = typer.Option(None, "--note")) -> None:
+    """Reject a run's changes (not integrated; task returns to ready; branch kept)."""
+    from projectos.services import integration_service as integ
+
+    console.print(integ.reject(get_app(), run_id, actor=_actor(), note=note))
+
+
+@app.command("worktrees")
+def worktrees_cmd(as_json: bool = typer.Option(False, "--json")) -> None:
+    """Run worktrees with their state and whether cleanup may remove them."""
+    from dataclasses import asdict
+
+    from projectos.services import integration_service as integ
+
+    items = integ.worktrees(get_app())
+    if as_json:
+        out_json([asdict(w) for w in items])
+        return
+    t = Table(title="Run worktrees")
+    for c in ("Run", "Project", "Run status", "Branch", "Dirty", "Commits", "Merged", "Cleanup"):
+        t.add_column(c)
+    for w in items:
+        t.add_row(
+            w.run_id,
+            w.project,
+            w.run_status,
+            w.branch or "—",
+            "yes" if w.dirty else "no",
+            str(w.commits),
+            "yes" if w.merged else "no",
+            ("[green]removable[/green] " if w.removable else "[yellow]keep[/yellow] ")
+            + escape(w.reason),
+        )
+    console.print(t)
+
+
+@app.command()
+def cleanup(
+    completed: bool = typer.Option(
+        False, "--completed", help="Remove removable worktrees of finished runs."
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Only show what would happen."),
+    include_uncommitted: bool = typer.Option(
+        False,
+        "--include-uncommitted",
+        help="Also remove finished runs' worktrees with uncommitted changes (explicit).",
+    ),
+) -> None:
+    """Remove worktrees of finished runs. Dry run unless --completed is given.
+
+    Active/paused/awaiting runs and uncommitted work are always kept (unless
+    --include-uncommitted). Committed work stays on its branch; only fully merged branches are
+    deleted (git branch -d)."""
+    from projectos.services import integration_service as integ
+
+    apply = completed and not dry_run
+    for line in integ.cleanup(get_app(), apply=apply, include_uncommitted=include_uncommitted):
+        console.print(line)
+    if not apply:
+        console.print("(dry run — use `pos cleanup --completed` to apply)")
 
 
 # =============================================================== obsidian / sync

@@ -73,7 +73,8 @@ def test_full_feature_workflow_with_decision_and_approval(ctx: Ctx) -> None:
     cp = ctx.app.store.run_checkpoint(rid)
     assert cp.state == "architecture"  # resumes exactly where the decision was requested
     assert run(ctx, orch, rid) == RunStatus.AWAITING_APPROVAL
-    assert tm.load(tid).meta.status == TaskStatus.AWAITING_APPROVAL
+    t0 = tm.load(tid)
+    assert t0.meta.status == TaskStatus.DONE and t0.meta.integration == "pending"
     appr = pending(orch, rid)
     orch.resolve_decision(appr, "approve", actor="test")
     assert run(ctx, orch, rid) == RunStatus.COMPLETED

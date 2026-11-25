@@ -197,3 +197,32 @@ def test_reply_redacts_tokens() -> None:
     r = Reply("leak 123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawq")
     assert "AAHdq" not in r.text
     asyncio.get_event_loop_policy()
+
+
+async def test_tasks_run_button_and_integration_permissions(ctx: Ctx) -> None:
+    enable(ctx, allow_remote_execution=True, allow_remote_approval=True)
+    allow_project_exec(ctx)
+    tid = TaskManager(ctx.project).create(title="Rewrite README").id
+    c = core(ctx)
+    replies = await c.handle_message(1, ME, "/tasks demo")
+    assert ("▶ " + tid, f"run:{tid}") in [b for row in replies[0].buttons for b in row]
+    out = texts(await c.handle_callback(2, ME, f"run:{tid}"))
+    assert "Queued RUN-" in out
+    rid = ctx.app.store.list_runs()[0]["id"]
+    assert ctx.app.store.get_run(rid)["task_id"] == tid
+    await Orchestrator(ctx.app).execute(rid)  # mock run → awaiting integration
+    ch = await c.handle_message(3, ME, f"/changes {rid}")
+    labels = [b[0] for row in ch[0].buttons for b in row]
+    assert "❌ Reject" in labels and "✅ Merge" not in labels  # remote merge still off
+    assert "Remote merge is disabled" in texts(await c.handle_message(4, ME, f"/merge {rid}"))
+    assert "rejected" in texts(await c.handle_callback(5, ME, f"rej:{rid}"))
+    assert TaskManager(ctx.project).load(tid).meta.integration == "rejected"
+
+
+async def test_run_button_requires_remote_execution(ctx: Ctx) -> None:
+    enable(ctx)
+    tid = TaskManager(ctx.project).create(title="x").id
+    replies = await core(ctx).handle_message(1, ME, "/tasks demo")
+    assert replies[0].buttons == [] and "remote execution" in replies[0].text
+    out = texts(await core(ctx).handle_callback(2, ME, f"run:{tid}"))
+    assert "remote execution is disabled" in out

@@ -7,6 +7,7 @@ audited. Write operations require an explicit project argument and remote permis
 
 from __future__ import annotations
 
+import asyncio
 import shlex
 from collections.abc import Callable
 from typing import Any
@@ -33,7 +34,10 @@ HELP = """Project OS remote control
 /runs — recent runs · /logs <run-id> — run transitions
 /pause|/resume|/cancel <run-id>
 /decisions — pending decisions · /decide <DEC-id> — show with buttons
-/approve <DEC-id> — approve an approval request
+/approve <DEC-id> — approve (integration: merge later)
+/changes [run-id] — completed changes awaiting integration, diff summary
+/merge <run-id> — merge an approved run branch (needs allow_remote_merge)
+/reject <run-id> — reject a run's changes
 /report [project] · /health
 /ask <project> <role> <question> — read-only consultation"""
 
@@ -123,7 +127,27 @@ class TelegramCore:
         try:
             kind, *rest = data.split(":")
             if kind == "dec" and len(rest) == 3:
+                d = DecisionManager(self.app.store).get(rest[0])
+                if d.kind == "approval" and d.run_id and rest[1] in ("merge", "reject"):
+                    if d.version != int(rest[2]):
+                        return [Reply(f"⚠️ {d.id} changed; open /changes {d.run_id}")]
+                    fn = self.cmd_merge if rest[1] == "merge" else self.cmd_reject
+                    return await fn(ident, [d.run_id], update_id)
                 return self._decide(ident, rest[0], rest[1], int(rest[2]))
+            if kind == "run" and len(rest) == 1:
+                proj = self.app.project_for_task(rest[0])
+                return await self._start(
+                    ident,
+                    [proj.id, rest[0]],
+                    update_id,
+                    resolve_workflow(self.app.workspace, proj.config),
+                )
+            if kind == "chg" and len(rest) == 1:
+                return await self.cmd_changes(ident, rest, update_id)
+            if kind == "mrg" and len(rest) == 1:
+                return await self.cmd_merge(ident, rest, update_id)
+            if kind == "rej" and len(rest) == 1:
+                return await self.cmd_reject(ident, rest, update_id)
             if kind == "sel" and len(rest) == 1:
                 return await self.cmd_select(ident, rest, update_id)
             if kind == "ctl" and len(rest) == 2 and rest[0] in ("pause", "cancel", "resume"):
@@ -148,6 +172,12 @@ class TelegramCore:
         if sel:
             return sel
         raise ProjectOSError("specify a project (see /projects)")
+
+    def _exec_allowed(self, project: str) -> bool:
+        try:
+            return remote_execution_allowed(self.app.workspace, self.app.project(project).config)
+        except ProjectOSError:
+            return False
 
     def _require_exec(self, project: str) -> None:
         proj = self.app.project(project)
@@ -207,10 +237,23 @@ class TelegramCore:
         ]
         if not tasks:
             return [Reply(f"{pid}: no open tasks.")]
+        runnable = [
+            t
+            for t in tasks
+            if t.meta.status in (TaskStatus.BACKLOG, TaskStatus.READY, TaskStatus.BLOCKED)
+        ]
+        buttons = (
+            [[(f"▶ {t.id}", f"run:{t.id}")] for t in runnable[:12]]
+            if self._exec_allowed(pid)
+            else []
+        )
+        footer = "" if buttons else "\n(Run buttons need remote execution to be enabled.)"
         return [
             Reply(
                 f"{pid} open tasks:\n"
                 + "\n".join(f"• {t.id} [{t.meta.status.value}] {t.meta.title}" for t in tasks[:40])
+                + footer,
+                buttons,
             )
         ]
 
@@ -372,6 +415,106 @@ class TelegramCore:
         result = self.orch.request_resume(args[0], actor="telegram")
         self.wake()
         return [Reply(f"{args[0]}: {result}")]
+
+    async def cmd_changes(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
+        from projectos.services import integration_service as integ
+
+        if not args:
+            items = []
+            for r in self.app.store.list_runs(limit=100):
+                if r["status"] != "awaiting_approval":
+                    continue
+                ch = await asyncio.to_thread(integ.changes, self.app, r["id"])
+                items.append(ch)
+            if not items:
+                return [Reply("No completed changes awaiting integration.")]
+            return [
+                Reply(
+                    "Awaiting integration:\n"
+                    + "\n".join(
+                        f"• {c.run_id} {c.project} {c.task_id or ''} — {len(c.files)} file(s)"
+                        for c in items
+                    ),
+                    [[(f"🔍 {c.run_id}", f"chg:{c.run_id}")] for c in items[:10]],
+                )
+            ]
+        ch = await asyncio.to_thread(integ.changes, self.app, args[0])
+        lines = [
+            f"{ch.run_id} · {ch.project} · {ch.task_id or ''}",
+            f"integration: {ch.integration or ch.status}" + (" · merged" if ch.merged else ""),
+            f"{ch.branch} → {ch.target}",
+            "",
+            *(ch.commits[:5] or ["(uncommitted)"]),
+            "",
+            ch.stat.splitlines()[-1] if ch.stat else "no changes",
+            *[f"  {f}" for f in ch.files[:15]],
+            "",
+            "Verification:",
+            *[f"  {v}" for v in ch.verification[:6]],
+        ]
+        if ch.modified_since_verification:
+            lines.append("⚠️ changed after verification — merge will be refused")
+        buttons: list[list[tuple[str, str]]] = []
+        if not ch.merged and (ch.pending_decision or ch.integration == "approved"):
+            row = []
+            if self.settings.allow_remote_merge and self.settings.allow_remote_approval:
+                row.append(("✅ Merge", f"mrg:{ch.run_id}"))
+            if ch.pending_decision and self.settings.allow_remote_approval:
+                row.append(("❌ Reject", f"rej:{ch.run_id}"))
+            if row:
+                buttons.append(row)
+            else:
+                lines.append(f"\nLocal: pos merge {ch.run_id} · pos reject {ch.run_id}")
+        return [Reply("\n".join(lines), buttons)]
+
+    async def cmd_merge(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
+        from projectos.services import integration_service as integ
+
+        if not args:
+            return [Reply("Usage: /merge <run-id>")]
+        if not (self.settings.allow_remote_merge and self.settings.allow_remote_approval):
+            self.app.store.audit(
+                actor=f"tg:{ident.user_id}",
+                channel="telegram",
+                action="git.merge",
+                target=args[0],
+                allowed=False,
+                detail={"reason": "remote merge disabled"},
+            )
+            return [
+                Reply(
+                    "Remote merge is disabled (telegram.allow_remote_merge and "
+                    f"allow_remote_approval). Locally: pos merge {args[0]}"
+                )
+            ]
+        msg = await asyncio.to_thread(
+            integ.merge,
+            self.app,
+            args[0],
+            actor=f"tg:{ident.user_id}",
+            channel="telegram",
+            finish=False,
+        )
+        self.wake()
+        return [Reply(f"✅ {msg}")]
+
+    async def cmd_reject(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
+        from projectos.services import integration_service as integ
+
+        if not args:
+            return [Reply("Usage: /reject <run-id>")]
+        if not self.settings.allow_remote_approval:
+            return [Reply(f"Remote approval is disabled. Locally: pos reject {args[0]}")]
+        msg = await asyncio.to_thread(
+            integ.reject,
+            self.app,
+            args[0],
+            actor=f"tg:{ident.user_id}",
+            channel="telegram",
+            finish=False,
+        )
+        self.wake()
+        return [Reply(msg)]
 
     def _decide(self, ident: Identity, decision_id: str, option: str, version: int) -> list[Reply]:
         if not self.settings.allow_remote_approval:
