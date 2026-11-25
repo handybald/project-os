@@ -824,7 +824,10 @@ class Orchestrator:
             lines.append("Verification SKIPPED (not passed): " + "; ".join(sorted(skipped)))
         for name, r in cp.last_results.items():
             if not name.startswith("__"):
-                lines.append(f"{name}: {r.get('status')} — {r.get('summary', '')[:200]}")
+                lines.append(
+                    f"{name} ({r.get('role', '?')} via {r.get('provider', '?')}): "
+                    f"{r.get('status')} — {r.get('summary', '')[:200]}"
+                )
         return self.decisions.create(
             project=proj.id,
             kind="approval",

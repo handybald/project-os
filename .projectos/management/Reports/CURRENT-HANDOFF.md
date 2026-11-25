@@ -78,3 +78,11 @@ Commit Walletify's management layer and cleanup, install Flutter, then start rea
   Antigravity has no verified isolation flag (capability `config_isolation: false`).
 - Machine `extra_path` now points at Flutter 3.44.0 (`~/fvm/versions/3.44.0/bin`, CI pin).
 - WAL-012 (RUN-0009): done, awaiting integration (DEC-004); analyze + tests pass on 3.44.0.
+
+## 2026-11-26 — Balanced provider routing
+
+- Weighted pools + fallbacks per role, WRR with persisted state, per-run affinity, rate-limit
+  exclusion with parsed reset times. Workspace: manager claude 70/antigravity 30, developer
+  codex 50/antigravity 50, architect/reviewer/curator antigravity, qa codex, portfolio claude.
+- Antigravity validated live (agy 1.5.16): read-only and write calls, and a full fast run
+  (manager + developer on agy) on a disposable repo — structured output under --sandbox.

@@ -75,3 +75,20 @@ are never agent-writable.
 Verification failures are compared with the base commit (once per command and base commit, cached in the state directory). A failure that also occurs on the base commit with no new diagnostics is recorded as **pre-existing** and does not block the run; new diagnostics do. Files modified by verification tools (lockfiles, generated code) are restored so only the agent's changes form the diff.
 
 Running an existing task: `pos run <project> --task WAL-004` or `pos run <project> WAL-004`. An unknown task id is rejected before anything is created or invoked.
+
+## Provider routing
+
+```yaml
+agents:
+  manager:   {provider: claude, providers: {claude: 70, antigravity: 30}, fallback: codex}
+  developer: {provider: codex,  providers: {codex: 50, antigravity: 50},  fallback: [claude]}
+  reviewer:  {provider: antigravity, fallback: claude}      # single provider still works
+```
+
+Selection is deterministic smooth weighted round-robin per role (state in the runtime DB). A run
+keeps the provider it picked for a role (affinity) for repairs and evaluation. A provider that
+reports a usage/rate limit is skipped until its stated reset time (default cooldown 60 min when
+none is stated); the run switches once to the next usable pool member or fallback. Nothing is
+invoked twice to balance usage. Project config `agents:` overrides the workspace per role.
+`pos providers status` shows calls, outcomes, time, reported tokens/cost and limits;
+`pos providers clear-limit <name>` re-enables a provider early.
