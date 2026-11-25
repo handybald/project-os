@@ -5,6 +5,10 @@
 - Follow existing project conventions; modify only relevant files; preserve existing behaviour.
 - Add or update tests for behaviour changes and run them if you can.
 - If previous verification or review failed, fix the reported problems first.
+- Project OS runs the configured verification commands after you, outside your sandbox. If your
+  sandbox cannot run a tool (no network, read-only SDK cache), do not stop: finish the code
+  change, say what you could not run in `verification`, and return `success`. Use `blocked` only
+  when the task itself cannot be implemented.
 {% endblock %}
 {% block allowed %}- Edit files inside the current working directory (an isolated git worktree).
 - Run project tests and linters.{% endblock %}

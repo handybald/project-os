@@ -123,4 +123,7 @@ def test_agents_cannot_write_engine_records(ctx: Ctx) -> None:
     tid = TaskManager(ctx.project).create(title="t", acceptance_criteria=["c"], status="ready").id
     rid = orch.create_run("demo", "fast", task_id=tid)
     asyncio.run(orch.execute(rid))
-    assert "management record" in ctx.app.store.get_run(rid)["error"]
+    cp = ctx.app.store.run_checkpoint(rid)
+    # The write is reverted (kept as evidence), never committed to the run branch.
+    assert cp.last_results["implementation"]["quarantined"]
+    assert not (Path(cp.worktree or "") / mg / "Tasks" / "DEM-001" / "task.md").exists()

@@ -40,7 +40,7 @@ from projectos.config import (
 from projectos.core.context_builder import ContextBuilder
 from projectos.core.decision_manager import DecisionManager
 from projectos.core.event_bus import EventBus
-from projectos.core.policy_engine import PolicyEngine
+from projectos.core.policy_engine import PolicyEngine, classify_project_path
 from projectos.core.task_manager import TaskManager
 from projectos.daemon.process_manager import run_process, scrubbed_env
 from projectos.exceptions import (
@@ -104,6 +104,16 @@ _DIAG_RE = re.compile(
     r"(?i)(\berror\b|\bwarning\b|\bfail(ed|ure)?\b|exception|traceback|assert|"
     r"\bundefined\b|not found|cannot|could not|\bE\d{3,}\b|^\s*E\s)"
 )
+
+
+LOCKFILES = {
+    "pubspec.yaml": "pubspec.lock",
+    "package.json": "package-lock.json",
+    "pyproject.toml": "uv.lock",
+    "Cargo.toml": "Cargo.lock",
+    "go.mod": "go.sum",
+    "Gemfile": "Gemfile.lock",
+}
 
 
 def _ignored(cwd: Path, rel: str) -> bool:
@@ -363,6 +373,43 @@ class Orchestrator:
             actor=actor, channel=actor, action="run.pause", target=run_id, allowed=True
         )
         return result
+
+    def resume_from(self, run_id: str, state: str, actor: str = "cli") -> str:
+        """Explicitly continue a blocked/failed run at the state where it stopped or one of
+        that state's direct successors. Keeps the worktree and all previous results."""
+        run = self.store.get_run(run_id)
+        status = RunStatus(run["status"])
+        if status not in (RunStatus.BLOCKED, RunStatus.FAILED):
+            raise ConflictError(f"{run_id} is {status.value}; --from is for blocked/failed runs")
+        cp = Checkpoint.model_validate_json(run["checkpoint"])
+        proj, _ = self._ctx(run["project"])
+        wf = load_workflow(run["workflow"], proj, self.app.workspace_root)
+        stopped = cp.state
+        allowed = {stopped, *wf.states[stopped].transitions.values()} - {RETURN}
+        allowed = {s for s in allowed if wf.states[s].type != "terminal"}
+        if state not in allowed:
+            raise ValidationError(
+                f"{run_id} stopped at {stopped!r}; resume from one of: {', '.join(sorted(allowed))}"
+            )
+        if cp.worktree and not Path(cp.worktree).exists():
+            raise ConflictError(f"{run_id} worktree is gone; re-run the task instead")
+        cp.state, cp.in_flight, cp.block_reason, cp.pending_decision_id = state, None, None, None
+        self.store.add_transition(run_id, stopped, "resumed_by_human", state)
+        self.store.update_run(
+            run_id, status=RunStatus.QUEUED, checkpoint=cp, error="", expected_status=[status]
+        )
+        if run.get("task_id"):
+            self._set_task(proj, run["task_id"], TaskStatus.IN_PROGRESS, force=True)
+        self.store.audit(
+            actor=actor,
+            channel=actor,
+            action="run.resume_from",
+            target=run_id,
+            allowed=True,
+            detail={"from": stopped, "to": state},
+        )
+        self._emit("run.resumed", self.store.get_run(run_id), f"{run_id} resumed at {state}")
+        return f"queued at {state}"
 
     def request_resume(self, run_id: str, actor: str = "cli") -> str:
         run = self.store.get_run(run_id)
@@ -1102,7 +1149,24 @@ class Orchestrator:
             changed = git.changed_files(cwd, cp.base_commit)
             after = self._fingerprint(cwd, cp)
             touched = sorted(f for f in set(before) | set(after) if before.get(f) != after.get(f))
-            violations = pe.check_changes(role, touched, proj.config.project.management_dir)
+            mgmt = proj.config.project.management_dir
+            records = [f for f in touched if classify_project_path(f, mgmt) == "engine"]
+            if records:
+                # The agent may not write Project OS records: revert them (the write never
+                # lands) but keep the content as evidence instead of discarding useful work.
+                kept = self.quarantine(run["id"], cwd, cp.base_commit, records)
+                self.store.audit(
+                    actor=f"{role}:{provider_used}",
+                    channel="engine",
+                    action="write.management_record",
+                    target=run["id"],
+                    allowed=False,
+                    detail={"files": records, "kept_as": kept},
+                )
+                cp.last_results[name]["quarantined"] = kept
+                touched = [f for f in touched if f not in records]
+                changed = git.changed_files(cwd, cp.base_commit)
+            violations = pe.check_changes(role, touched, mgmt)
             cp.last_results[name]["touched_files"] = touched
             cp.last_results[name]["changed_files"] = changed
             if violations:
@@ -1161,6 +1225,31 @@ class Orchestrator:
             seen.add(oid)
             out.append(o.model_copy(update={"id": oid}))
         return out
+
+    def quarantine(self, run_id: str, cwd: Path, base: str, paths: list[str]) -> list[str]:
+        """Move agent-written management records out of the worktree into the run directory
+        (as evidence) and restore the worktree to the base version of those paths."""
+        qdir = self.run_dir(run_id) / "quarantine"
+        kept = []
+        for rel in paths:
+            src = safe_join(cwd, rel)
+            if src.is_file() and not src.is_symlink():
+                dest = safe_join(qdir, rel)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dest)
+                kept.append(str(dest))
+            if _tracked_at(cwd, base, rel):
+                git.git(cwd, "checkout", base, "--", rel)
+            elif src.exists() and not src.is_symlink():
+                src.unlink()
+        # drop now-empty directories the agent created
+        for rel in paths:
+            parent = safe_join(cwd, rel).parent
+            with contextlib.suppress(OSError):
+                while parent != cwd and not any(parent.iterdir()):
+                    parent.rmdir()
+                    parent = parent.parent
+        return kept
 
     @staticmethod
     def _install_worktree_files(proj: ProjectHandle, wt: Path) -> list[str]:
@@ -1530,7 +1619,12 @@ class Orchestrator:
         if not cp.worktree or not cp.base_commit:
             return []
         restored = []
-        for rel in git.changed_files(cwd, cp.base_commit):
+        changed_now = git.changed_files(cwd, cp.base_commit)
+        # A lockfile updated by a tool is intended when the agent changed its manifest.
+        keep = {lock for manifest, lock in LOCKFILES.items() if manifest in before}
+        for rel in changed_now:
+            if rel in keep or any(rel.endswith("/" + k) for k in keep):
+                continue
             p = cwd / rel
             now = p.read_bytes() if p.is_file() and not p.is_symlink() else None
             if rel in before:

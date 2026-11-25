@@ -911,6 +911,10 @@ def logs(
             )
     for name, r in results.items():
         console.print(f"  [dim]{name} (latest): {escape(str(r.get('summary', ''))[:300])}[/dim]")
+        for q in r.get("quarantined", []):
+            console.print(
+                f"  [yellow]agent-written record reverted, kept as evidence:[/yellow] {q}"
+            )
     if cp.verification:
         console.print("\n[bold]Verification (executed by Project OS)[/bold]")
         for v in cp.verification:
@@ -946,11 +950,19 @@ def cancel(run_id: str) -> None:
 
 
 @app.command()
-def resume(run_id: str, detach: bool = typer.Option(False, "--detach")) -> None:
-    """Resume a paused/interrupted run (or execute a queued one)."""
+def resume(
+    run_id: str,
+    detach: bool = typer.Option(False, "--detach"),
+    from_state: str | None = typer.Option(
+        None, "--from", help="Blocked runs: continue at this state (where it stopped or next)."
+    ),
+) -> None:
+    """Resume a paused/interrupted run, or continue a blocked run with --from STATE."""
     a = get_app()
     orch = Orchestrator(a)
-    if a.store.get_run(run_id)["status"] != RunStatus.QUEUED.value:
+    if from_state:
+        console.print(f"{run_id}: {orch.resume_from(run_id, from_state, actor=_actor())}")
+    elif a.store.get_run(run_id)["status"] != RunStatus.QUEUED.value:
         orch.request_resume(run_id)
     mode, _ = run_service.dispatch(a, run_id, detach=detach, orch=orch)
     if mode == "foreground":

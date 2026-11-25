@@ -13,6 +13,8 @@
 - Files a verification tool changed (lockfiles, generated files) are restored by Project OS and
   are not the Developer's changes; do not ask the Developer to revert them.
 - Add one `verification` item per acceptance criterion with evidence from the diff/test output.
+- Criteria that only a human can check (device QA, store/console settings, release signing)
+  are follow-ups for the human approval, not reasons to reject; list them in `details`.
 {% endblock %}
 {% block allowed %}- Read files in the working directory.{% endblock %}
 {% block forbidden %}- Editing files.

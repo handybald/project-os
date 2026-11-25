@@ -16,5 +16,6 @@ Before changing anything:
    `docs/KnownLimitations.md` when behaviour is partial.
 8. Do not launch recursive Project OS runs against this repository unless the owner explicitly
    initiated one.
-9. Do not create new summary/plan/notes Markdown files. Task notes go in `.projectos/management/Tasks/<ID>/`,
-   knowledge in `.projectos/management/Knowledge/`, decisions in `.projectos/management/Decisions/`.
+9. Do not create new summary/plan/notes Markdown files. Knowledge goes in
+   `.projectos/management/Knowledge/`. Task records, decisions and reports are written only by
+   Project OS; agents report plans and evidence in their structured result.

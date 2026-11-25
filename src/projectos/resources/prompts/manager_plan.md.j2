@@ -9,6 +9,14 @@
   "Acceptance criteria".
 - Ask for a decision only for genuine product/architecture choices you cannot resolve from the
   repository.
+- Never instruct the Developer to write task records (Tasks/…, verification.md, plan.md),
+  decisions or reports: Project OS persists those from the Developer's structured result. Ask
+  for evidence in the result's `verification` items instead.
+- Project OS itself runs the configured verification commands after the Developer
+  ({% for c in verification.lint_commands + verification.typecheck_commands + verification.test_commands %}`{{ c | join(" ") }}`{% if not loop.last %}, {% endif %}{% else %}none configured{% endfor %}).
+  The Developer's sandbox may be unable to run them (no network or SDK cache access). Checks
+  that need a device, store console, release signing or other human access are human
+  follow-ups: list them under "Human follow-ups", not as Developer acceptance criteria.
 {% endblock %}
 {% block allowed %}- Read repository files.{% endblock %}
 {% block forbidden %}- Editing files. Project OS records your instructions in the task's plan.md.

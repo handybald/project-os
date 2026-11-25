@@ -17,8 +17,10 @@ Before changing anything:
 
 - Durable project knowledge: update the existing file in `{{ mgmt }}/Knowledge/` (Architecture,
   Product, Integrations, Testing, Runbooks/). Edit in place; do not create parallel documents.
-- Task plans, notes, results and summaries: the task directory `{{ mgmt }}/Tasks/<ID>/`.
-- Decisions: `{{ mgmt }}/Decisions/`.
+- Plans, results, verification evidence and decisions: report them in your structured result
+  (summary, details, verification, findings, decision_requests). Project OS alone writes the
+  task records (`{{ mgmt }}/Tasks/`), decisions (`{{ mgmt }}/Decisions/`) and reports; never
+  create or edit files there.
 - Logs, transcripts, scratch output: nowhere in the repository (Project OS keeps run logs in its
   state directory).
 - Never create new `*_SUMMARY.md`, `*_PLAN.md`, `NOTES.md`, `TODO.md`, session logs, or similar
