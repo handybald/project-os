@@ -101,7 +101,11 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
     status = RunStatus(run["status"])
     if status == RunStatus.AWAITING_APPROVAL and cp.pending_decision_id:
         # `pos merge` is the explicit authorization: resolve the integration gate with it.
-        orch.resolve_decision(cp.pending_decision_id, "merge", actor=actor, channel=channel)
+        gate = orch.decisions.get(cp.pending_decision_id)
+        option = "merge" if gate.option("merge") else "approve"  # older approval requests
+        orch.resolve_decision(cp.pending_decision_id, option, actor=actor, channel=channel)
+        if run.get("task_id"):
+            _mark(app, proj, run, "approved")
         if finish:
             _finish_run(app, run_id, orch)
         run, cp, proj = _run(app, run_id)
