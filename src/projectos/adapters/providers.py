@@ -17,7 +17,11 @@ None of the adapters ever passes bypass/dangerous permission flags.
 from __future__ import annotations
 
 import json
+import os
+import re
 import shlex
+import tomllib
+from pathlib import Path
 from typing import Any
 
 from projectos.adapters.base import (
@@ -40,6 +44,68 @@ FORBIDDEN_FLAGS = (
 )
 
 
+_MCP_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def classify_message(msg: str) -> ResultStatus:
+    low = msg.lower()
+    if any(
+        k in low
+        for k in ("usage limit", "rate limit", "rate_limit", "429", "quota", "too many requests")
+    ):
+        return ResultStatus.RATE_LIMITED
+    if any(k in low for k in ("not logged in", "log in", "login", "unauthorized", "401")):
+        return ResultStatus.AUTHENTICATION_REQUIRED
+    return ResultStatus.FAILURE
+
+
+def codex_isolation_args(options: dict[str, Any]) -> list[str]:
+    """Keep the user's ~/.codex/config.toml (model, auth) but switch off unrelated
+    integrations for Project OS runs. Verified against codex-cli 0.163:
+    `--disable <feature>` and `-c mcp_servers.<name>.enabled=false`.
+    Plugin-provided MCP servers (e.g. curated remote apps) disappear with `plugins`."""
+    if options.get("isolate", True) is False:
+        return []
+    allow = set(options.get("mcp_allow", []) or [])
+    args: list[str] = []
+    for feature in ("plugins", "remote_plugin", "apps", "hooks"):
+        args += ["--disable", feature]
+    args += ["-c", "notify=[]"]
+    for name in sorted(_user_codex_mcp_servers()):
+        if name not in allow and _MCP_NAME.match(name):
+            args += ["-c", f"mcp_servers.{name}.enabled=false"]
+    return args
+
+
+def _user_codex_mcp_servers() -> list[str]:
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        data = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return []
+    servers = data.get("mcp_servers", {})
+    return [str(k) for k in servers] if isinstance(servers, dict) else []
+
+
+def claude_isolation_args(options: dict[str, Any]) -> list[str]:
+    """Claude Code 2.1: `--strict-mcp-config` loads only MCP servers given via `--mcp-config`
+    (here: allow-listed servers copied from ~/.claude.json), and `--setting-sources
+    project,local` skips user-level settings (hooks, enabled plugins). Auth is unaffected."""
+    if options.get("isolate", True) is False:
+        return []
+    args = ["--strict-mcp-config", "--setting-sources", "project,local"]
+    allow = list(options.get("mcp_allow", []) or [])
+    if allow:
+        try:
+            cfg = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            cfg = {}
+        servers = {k: v for k, v in (cfg.get("mcpServers") or {}).items() if k in allow}
+        if servers:
+            args += ["--mcp-config", json.dumps({"mcpServers": servers})]
+    return args
+
+
 def assert_safe(argv: list[str]) -> None:
     for a in argv[1:]:
         if a in FORBIDDEN_FLAGS:
@@ -60,6 +126,7 @@ class CodexAdapter(ProviderAdapter):
             "usage_reporting": True,
             "cost_reporting": False,
             "streaming_logs": True,
+            "config_isolation": True,
         }
 
     def sandbox(self) -> str:
@@ -85,6 +152,7 @@ class CodexAdapter(ProviderAdapter):
             argv += ["--output-schema", str(schema)]
         if req.model:
             argv += ["-m", req.model]
+        argv += codex_isolation_args(req.options)
         argv.append("-")
         assert_safe(argv)
         return argv, req.prompt
@@ -92,6 +160,7 @@ class CodexAdapter(ProviderAdapter):
     def normalize(self, req: AgentRequest, proc: ProcessResult) -> AgentResponse:
         session = None
         usage: dict[str, Any] | None = None
+        error_msg = ""
         for line in proc.stdout.splitlines():
             try:
                 ev = json.loads(line)
@@ -102,8 +171,23 @@ class CodexAdapter(ProviderAdapter):
             session = ev.get("thread_id") or ev.get("session_id") or session
             if isinstance(ev.get("usage"), dict):
                 usage = ev["usage"]
+            if ev.get("type") in ("error", "turn.failed"):
+                raw = ev.get("error")
+                err: dict[str, Any] = raw if isinstance(raw, dict) else ev
+                error_msg = str(err.get("message", ""))[:500]
         last = req.run_dir / f"{req.invocation_key}.last.json"
         text = last.read_text(encoding="utf-8") if last.exists() else ""
+        if error_msg and not text.strip():
+            # Codex reported a turn error on stdout: that is the authoritative cause.
+            return AgentResponse(
+                harness_result(classify_message(error_msg), f"codex: {error_msg}"),
+                proc.exit_code,
+                session,
+                None,
+                usage,
+                proc.stdout,
+                proc.stderr,
+            )
         result = (
             parse_or_invalid(text)
             if text.strip()
@@ -126,6 +210,7 @@ class ClaudeAdapter(ProviderAdapter):
             "usage_reporting": True,
             "cost_reporting": True,
             "streaming_logs": False,
+            "config_isolation": True,
         }
 
     def sandbox(self) -> str:
@@ -149,6 +234,7 @@ class ClaudeAdapter(ProviderAdapter):
             argv += ["--model", req.model]
         if req.session_id:
             argv += ["--resume", req.session_id]
+        argv += claude_isolation_args(req.options)
         assert_safe(argv)
         return argv, req.prompt
 
@@ -207,6 +293,7 @@ class AntigravityAdapter(ProviderAdapter):
             "cost_reporting": False,
             "streaming_logs": False,
             "experimental": True,
+            "config_isolation": False,  # no verified agy flag for MCP/plugin isolation
         }
 
     def sandbox(self) -> str:

@@ -76,6 +76,9 @@ _AUTH_RE = re.compile(
 _RATE_RE = re.compile(r"(rate.?limit|429\b|quota|usage limit|too many requests)", re.IGNORECASE)
 
 
+MCP_NOISE = re.compile(r"(rmcp::|\bmcp\b|MCP server|mcp_server)", re.IGNORECASE)
+
+
 def harness_result(status: ResultStatus, summary: str) -> AgentResult:
     return AgentResult(status=status, summary=summary[:4000])
 
@@ -89,7 +92,10 @@ def classify_failure(proc: ProcessResult) -> AgentResult | None:
     if proc.timed_out:
         return harness_result(ResultStatus.TIMEOUT, f"invocation exceeded {proc.duration:.0f}s")
     if proc.exit_code != 0:
-        text = (proc.stderr + "\n" + proc.stdout)[-4000:]
+        # MCP server startup/auth noise (e.g. a user's unrelated OAuth server) is not the
+        # provider's own failure; exclude it before classifying.
+        stderr = "\n".join(ln for ln in proc.stderr.splitlines() if not MCP_NOISE.search(ln))
+        text = (stderr + "\n" + proc.stdout)[-4000:]
         if _AUTH_RE.search(text):
             return harness_result(
                 ResultStatus.AUTHENTICATION_REQUIRED,
@@ -97,7 +103,7 @@ def classify_failure(proc: ProcessResult) -> AgentResult | None:
             )
         if _RATE_RE.search(text):
             return harness_result(ResultStatus.RATE_LIMITED, "provider rate limited the request")
-        tail = proc.stderr.strip().splitlines()[-3:] if proc.stderr.strip() else []
+        tail = stderr.strip().splitlines()[-3:] if stderr.strip() else []
         return harness_result(
             ResultStatus.FAILURE, f"provider exited with code {proc.exit_code}: {' | '.join(tail)}"
         )
@@ -195,6 +201,9 @@ class ProviderAdapter(ABC):
         else:
             resp = self.normalize(req, proc)
         resp.stdout_path, resp.stderr_path = out_p, err_p
+        noise = sum(1 for ln in proc.stderr.splitlines() if MCP_NOISE.search(ln))
+        if noise and resp.error is None:
+            resp.error = f"warning (non-fatal): {noise} MCP startup error line(s) in stderr"
         return resp
 
     def write_schema(self, req: AgentRequest) -> Path | None:
