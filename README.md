@@ -97,6 +97,30 @@ verification commands → Manager evaluates the real diff (≤ 2 corrections) �
 **standard** adds an independent Reviewer instead of Manager evaluation. **strict** uses all
 specialist roles and a policy gate. Approved work stays on the run branch; you merge it.
 
+## Daily use (fast profile)
+
+```bash
+pos tasks walletify                        # browse
+pos run walletify WAL-005                  # run an existing task (or a sentence objective)
+pos runs ; pos logs RUN-0007               # progress, reasons, verification
+pos changes                                # completed changes awaiting integration
+pos changes RUN-0007 [--diff]              # files, diff summary, commits, verification
+pos merge RUN-0007                         # explicit: approve + merge into the target branch
+pos approve DEC-…  /  pos reject RUN-0007  # approve without merging / reject
+pos worktrees ; pos cleanup --completed    # safe cleanup (dry run without --completed)
+```
+
+A run whose result the Manager accepts after verification marks the task **done**
+(implemented and verified); the change is committed on its isolated run branch. Integration is
+separate (`integration: pending → approved → merged | rejected`). `pos merge` refuses on
+conflicts, on a checkout that is not on the target branch, on local edits to files the merge
+touches, and on any change made after verification. Nothing is ever pushed.
+
+Telegram: `/tasks walletify` (▶ buttons run a task), `/runs`, `/logs RUN`, `/changes`,
+`/changes RUN`, `/merge RUN`, `/reject RUN`, `/decisions`. Running, approving and merging remotely
+each require their switch: `telegram.allow_remote_execution` (workspace and project),
+`allow_remote_approval`, `allow_remote_merge`.
+
 ## Using real agents
 
 ```bash
