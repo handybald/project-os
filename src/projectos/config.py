@@ -240,6 +240,12 @@ class VerificationSettings(Strict):
         return [*self.lint_commands, *self.typecheck_commands, *self.test_commands]
 
 
+class ManagementSettings(Strict):
+    # Commit Project OS management files (only the management directory) at task completion
+    # and after merges, on whatever branch is checked out. Off unless explicitly enabled.
+    checkpoint_commits: bool = False
+
+
 class ProjectTelegram(Strict):
     enabled: bool = True
     allow_remote_execution: bool = False
@@ -254,6 +260,7 @@ class ProjectConfig(Strict):
     verification: VerificationSettings = Field(default_factory=VerificationSettings)
     approval: ApprovalSettings = Field(default_factory=ApprovalSettings)
     telegram: ProjectTelegram = Field(default_factory=ProjectTelegram)
+    management: ManagementSettings = Field(default_factory=ManagementSettings)
     # Default workflow profile for this project (overrides the workspace default).
     workflow_profile: Profile | None = None
     # Context references always included for this project (relative to repo root).

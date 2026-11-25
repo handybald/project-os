@@ -11,25 +11,12 @@ import asyncio
 import contextlib
 import signal
 from collections.abc import Callable
-from pathlib import Path
 
 from projectos.core.orchestrator import Orchestrator
 from projectos.daemon import ipc
 from projectos.exceptions import DaemonError
 from projectos.models.run import RunStatus
 from projectos.services.workspace_service import App
-
-
-def uncommitted_management(root: Path) -> list[str]:
-    """Project OS files that agents in a run worktree will not see (not committed)."""
-    from projectos.integrations import git
-
-    if not git.is_repo(root):
-        return []
-    out = git.git(
-        root, "status", "--porcelain", "--", ".projectos", "AGENTS.md", "CLAUDE.md", check=False
-    )
-    return [ln[3:] for ln in out.splitlines() if ln.strip()]
 
 
 def daemon_running(app: App) -> bool:

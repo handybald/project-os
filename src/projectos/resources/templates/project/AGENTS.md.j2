@@ -13,6 +13,17 @@ Before changing anything:
 6. Report results in the structured format requested by the invoking prompt. Do not claim tests
    pass unless you ran them.
 
+## What is what
+
+- **Authoritative management files** (`{{ mgmt }}/`): owned by Project OS; tasks, decisions,
+  reports and verification records are written only by Project OS.
+- **Run context snapshot**: during a Project OS run, the current management files are given to
+  you as a read-only snapshot (its path is in your prompt). Copies inside your working
+  directory may be older; prefer the snapshot.
+- **Structured result**: your plans, evidence and findings go into the JSON result.
+- **Application source**: your working directory (an isolated checkout of the committed code).
+- **Runtime logs**: kept by Project OS outside the repository; never write logs into it.
+
 ## Where to write things (keep the repository clean)
 
 - Durable project knowledge: update the existing file in `{{ mgmt }}/Knowledge/` (Architecture,

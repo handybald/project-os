@@ -37,6 +37,7 @@ from projectos.config import (
     effective_approval,
     effective_execution,
 )
+from projectos.core import context_snapshot
 from projectos.core.context_builder import ContextBuilder
 from projectos.core.decision_manager import DecisionManager
 from projectos.core.event_bus import EventBus
@@ -879,6 +880,12 @@ class Orchestrator:
             self._set_task(proj, run["task_id"], TaskStatus.DONE)
             self._update_summary(run, cp, proj, "completed")
             self._emit("task.completed", run, f"{run['task_id']} done")
+            from projectos.services.integration_service import management_checkpoint
+
+            with contextlib.suppress(GitError):
+                management_checkpoint(
+                    self.app, proj, f"Project OS: {run['task_id']} completed ({run_id})"
+                )
         status = {
             "completed": RunStatus.COMPLETED,
             "blocked": RunStatus.BLOCKED,
@@ -1001,6 +1008,17 @@ class Orchestrator:
             cwd = proj.root
         task = TaskManager(proj).load(run["task_id"]) if run.get("task_id") else None
         extra = self._extra_inputs(cp, role, cwd, sdef)
+        snapshot = None
+        if cwd != proj.root:
+            # The worktree has committed sources; management context comes from the
+            # authoritative (possibly uncommitted) files via a refreshed run snapshot.
+            snapshot = context_snapshot.refresh(proj, self.run_dir(run["id"]), run.get("task_id"))
+            cp.context_version = snapshot.version
+            extra["context_snapshot"] = {
+                "path": str(snapshot.path),
+                "version": snapshot.version,
+                "files": [f["path"] for f in snapshot.files],
+            }
         built = ContextBuilder(self.app.workspace_root, proj).build(
             role=role,
             template=sdef.prompt,
@@ -1038,6 +1056,7 @@ class Orchestrator:
                 "call_index": cp.state_visits.get(name, 1) - 1,
                 "scenario_key": name,
                 "review": sdef.review,
+                "read_dirs": [str(snapshot.path)] if snapshot else [],
             },
         )
         before = self._fingerprint(cwd, cp) if sdef.access == "write" else {}
@@ -1046,13 +1065,24 @@ class Orchestrator:
             # One provider performs the work; another is tried only after a rate limit.
             tried.add(provider)
             req.model = assignment.model if provider == assignment.provider else None
+            manifest = built.manifest()
+            if snapshot:
+                manifest.append(
+                    {
+                        "layer": "snapshot",
+                        "source": str(snapshot.path),
+                        "version": snapshot.version,
+                        "sha256": snapshot.digest,
+                        "files": len(snapshot.files),
+                    }
+                )
             inv = self.store.start_invocation(
                 run_id=run["id"],
                 project=proj.id,
                 state=name,
                 role=role,
                 provider=provider,
-                context_manifest=built.manifest(),
+                context_manifest=manifest,
                 stdout_path=str(rdir / f"{req.invocation_key}.stdout.log"),
                 stderr_path=str(rdir / f"{req.invocation_key}.stderr.log"),
             )

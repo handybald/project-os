@@ -235,6 +235,8 @@ class ClaudeAdapter(ProviderAdapter):
         if req.session_id:
             argv += ["--resume", req.session_id]
         argv += claude_isolation_args(req.options)
+        for d in req.options.get("read_dirs", []) or []:
+            argv += ["--add-dir", str(d)]  # current management context snapshot
         assert_safe(argv)
         return argv, req.prompt
 
@@ -322,6 +324,8 @@ class AntigravityAdapter(ProviderAdapter):
             argv += ["--json-schema", json.dumps(req.schema)]
         if req.model:
             argv += ["--model", req.model]
+        for d in req.options.get("read_dirs", []) or []:
+            argv += ["--add-dir", str(d)]  # current management context snapshot
         argv += ["-p", self.PROMPT_PREFIX + req.prompt]  # argv element; never shell-interpreted
         assert_safe(argv)
         return argv, None

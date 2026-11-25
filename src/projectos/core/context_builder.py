@@ -58,6 +58,7 @@ ROLE_DOCS: dict[str, list[tuple[str, str]]] = {
     ],
 }
 ALWAYS = [
+    ("L2", "root:AGENTS.md"),
     ("L1", "ws:Global/Constitution.md"),
     ("L1", "ws:Global/Security.md"),
     ("L2", "proj:Constitution.md"),
@@ -144,6 +145,8 @@ class ContextBuilder:
 
     def _resolve(self, spec: str) -> tuple[Path, str] | None:
         kind, rel = spec.split(":", 1)
+        if kind == "root":
+            return safe_join(self.project.root, rel), f"repo:{rel}"
         if kind == "ws":
             if not self.ws:
                 return None

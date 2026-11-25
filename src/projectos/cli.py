@@ -720,16 +720,6 @@ def task_set_status(task_id: str, new_status: str) -> None:
 def _start(project: str, workflow: str, objective: str, task: str | None, detach: bool) -> None:
     a = get_app()
     orch = Orchestrator(a)
-    pending = run_service.uncommitted_management(a.project(project).root)
-    if pending:
-        err.print(
-            "[yellow]warning:[/yellow] uncommitted Project OS files are not visible to agents "
-            "in the run worktree: "
-            + ", ".join(pending[:6])
-            + (" …" if len(pending) > 6 else "")
-            + f"\n  commit them first: git -C {a.project(project).root} add AGENTS.md CLAUDE.md "
-            ".projectos && git commit"
-        )
     rid = orch.create_run(project, workflow, objective=objective, task_id=task, origin="cli")
     run = a.store.get_run(rid)
     console.print(

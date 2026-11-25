@@ -43,6 +43,18 @@ Access level for this invocation: **{{ access }}**{% if access == "read" %} — 
 {{ task_text }}
 {% endif %}
 {% block inputs %}{% endblock %}
+{% if extra.context_snapshot %}
+### Current Project OS management context (snapshot v{{ extra.context_snapshot.version }})
+
+Your working directory is an isolated checkout of the committed source. Project management
+files there (AGENTS.md, `{{ project.management_dir }}/…`) may be OLDER than the current ones.
+The current versions are in this read-only snapshot directory:
+`{{ extra.context_snapshot.path }}`
+Files: {{ extra.context_snapshot.files | join(", ") }}
+Read from the snapshot when you need them. Do not edit the snapshot (it is a regenerated copy);
+Knowledge updates go into `{{ project.management_dir }}/Knowledge/` in your working directory,
+everything else into your structured result.
+{% endif %}
 {% if extra.previous_results %}
 ### Previous workflow results
 

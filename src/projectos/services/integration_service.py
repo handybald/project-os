@@ -200,6 +200,8 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
         detail={"sha": sha, "run": run_id},
     )
     _mark(app, proj, run, "merged")
+    with contextlib.suppress(GitError):
+        management_checkpoint(app, proj, f"Project OS: {run.get('task_id') or run_id} merged")
     note = (
         f"; left your uncommitted edits untouched: {', '.join(sorted(dirty)[:5])}" if dirty else ""
     )
@@ -354,3 +356,40 @@ def cleanup(
         for d in base.glob("*/baseline-*") if base.exists() else []:
             shutil.rmtree(d, ignore_errors=True)
     return actions
+
+
+def management_checkpoint(app: App, proj: ProjectHandle, message: str) -> str | None:
+    """Optional commit of Project OS-owned management files only (never pushes).
+
+    `git commit --only -- <mgmt>` commits exactly the management directory; anything else the
+    user has staged or modified stays as it is. Returns the commit sha or None."""
+    if not proj.config.management.checkpoint_commits or not git.is_repo(proj.root):
+        return None
+    mgmt = proj.config.project.management_dir
+    if not git.git(proj.root, "status", "--porcelain", "--", mgmt).strip():
+        return None
+    git.git(proj.root, "add", "--", mgmt)
+    git.git(
+        proj.root,
+        "-c",
+        "user.name=Project OS",
+        "-c",
+        "user.email=projectos@localhost",
+        "commit",
+        "-q",
+        "--only",
+        "-m",
+        message,
+        "--",
+        mgmt,
+    )
+    sha = git.head(proj.root)
+    app.store.audit(
+        actor="engine",
+        channel="engine",
+        action="git.commit.management",
+        target=proj.id,
+        allowed=True,
+        detail={"sha": sha, "paths": [mgmt]},
+    )
+    return sha
