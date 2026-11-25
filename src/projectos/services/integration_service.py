@@ -160,11 +160,16 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
             f"{proj.root} is on {current!r}, not {target!r}; check out {target} "
             f"yourself (Project OS does not switch your branches)"
         )
-    dirty = git.tracked_changes(root)
-    if dirty:
+    # git merge never overwrites local modifications; still refuse up front if any locally
+    # modified tracked file is one the branch changes, and report unrelated local edits.
+    dirty = set(git.tracked_changes(root))
+    branch_files = set(git.git(root, "diff", "--name-only", f"{target}...{branch}").split())
+    untracked = set(git.git(root, "ls-files", "--others", "--exclude-standard").split())
+    overlap = sorted((dirty | untracked) & branch_files)
+    if overlap:
         raise ConflictError(
-            "main checkout has uncommitted changes to tracked files: "
-            + ", ".join(dirty[:8])
+            "uncommitted local changes in files this merge would change: "
+            + ", ".join(overlap[:8])
             + "; commit or stash them yourself first"
         )
     if git.is_ancestor(root, branch, target):
@@ -195,7 +200,10 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
         detail={"sha": sha, "run": run_id},
     )
     _mark(app, proj, run, "merged")
-    return f"merged {branch} into {target} ({sha[:10]}); not pushed"
+    note = (
+        f"; left your uncommitted edits untouched: {', '.join(sorted(dirty)[:5])}" if dirty else ""
+    )
+    return f"merged {branch} into {target} ({sha[:10]}); not pushed{note}"
 
 
 def reject(

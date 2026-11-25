@@ -61,15 +61,14 @@ def test_merge_happy_path(ctx: Ctx) -> None:
     assert any(a["action"] == "git.merge" for a in ctx.app.store.audit_log())
 
 
-def test_merge_refuses_dirty_checkout_wrong_branch_and_conflicts(ctx: Ctx) -> None:
-    rid = finished_run(ctx)
+def test_merge_refuses_overlapping_local_changes_wrong_branch_and_conflicts(ctx: Ctx) -> None:
+    rid = finished_run(ctx, {"app.py": "print('agent change')\n"})
     orch = Orchestrator(ctx.app)
     d = next(x for x in orch.decisions.pending() if x.run_id == rid)
     orch.resolve_decision(d.id, "approve", actor="t")
     asyncio.run(orch.execute(rid))
-    assert task_of(ctx, rid).meta.integration == "approved"
-    (ctx.repo / "app.py").write_text("print('user edit')\n")  # tracked change
-    with pytest.raises(ConflictError, match="uncommitted changes"):
+    (ctx.repo / "app.py").write_text("print('user edit')\n")  # same file the branch changes
+    with pytest.raises(ConflictError, match="uncommitted local changes in files this merge"):
         integ.merge(ctx.app, rid, actor="t")
     assert (ctx.repo / "app.py").read_text() == "print('user edit')\n"
     git(ctx.repo, "checkout", "-q", "--", "app.py")
@@ -77,14 +76,22 @@ def test_merge_refuses_dirty_checkout_wrong_branch_and_conflicts(ctx: Ctx) -> No
     with pytest.raises(ConflictError, match="not 'main'"):
         integ.merge(ctx.app, rid, actor="t")
     git(ctx.repo, "checkout", "-q", "main")
-    (ctx.repo / "greet.py").write_text("def greet():\n    return 'conflict'\n")
-    git(ctx.repo, "add", "greet.py")
-    git(ctx.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "conflict")
+    (ctx.repo / "app.py").write_text("print('conflicting commit')\n")
+    git(ctx.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qam", "conflict")
     head = git(ctx.repo, "rev-parse", "HEAD")
     with pytest.raises(ConflictError, match="would conflict"):
         integ.merge(ctx.app, rid, actor="t")
     assert git(ctx.repo, "rev-parse", "HEAD") == head  # nothing merged, tree untouched
     assert git(ctx.repo, "status", "--porcelain", "--untracked-files=no").strip() == ""
+
+
+def test_merge_keeps_unrelated_local_edits(ctx: Ctx) -> None:
+    rid = finished_run(ctx)
+    (ctx.repo / "README.md").write_text("user is editing\n")  # unrelated tracked file
+    msg = integ.merge(ctx.app, rid, actor="t")
+    assert "merged" in msg and "README.md" in msg
+    assert (ctx.repo / "README.md").read_text() == "user is editing\n"
+    assert (ctx.repo / "greet.py").read_text() == GOOD
 
 
 def test_merge_refuses_changes_after_verification(ctx: Ctx) -> None:
