@@ -56,3 +56,15 @@ Commit Walletify's management layer and cleanup, install Flutter, then start rea
 - WAL-004: RUN-0005 awaiting the owner's approval (DEC-002); branch
   `chore/WAL-004-replace-template-readme-with-real-setup-run-0005`. WAL-010/011 cancelled; their
   runs (RUN-0003/0004) and worktrees kept. Walletify management layer still uncommitted.
+
+## 2026-11-25 — Integration flow and daily use
+
+- Task done = implemented + verified + accepted by the Manager; integration is separate
+  (`task.integration`: pending/approved/merged/rejected). Fast/standard commit on the run
+  branch automatically (secret check first). `pos changes`, `pos merge`, `pos reject`,
+  `pos worktrees`, `pos cleanup` added; Telegram run buttons, `/changes`, `/merge`, `/reject`.
+- Walletify: fast profile, claude manager (fallback codex), codex developer (fallback claude),
+  local commits on run branches, integration approval required, remote run/approve/merge off.
+- WAL-004 (RUN-0005): approved by the owner (DEC-002, old-style approval); README change
+  verified-snapshot recorded; awaiting the owner's `pos merge RUN-0005`.
+- 178 tests pass.
