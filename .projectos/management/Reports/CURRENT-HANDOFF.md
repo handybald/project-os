@@ -41,3 +41,18 @@ updated_at: 2026-11-24
 Commit Walletify's management layer and cleanup, install Flutter, then start real Walletify work:
 `pos run walletify --task WAL-004` (README rewrite, low risk) as the first real task.
 - Walletify local verification needs `lib/firebase_options.dart` (gitignored; CI writes a dummy) — without it `flutter analyze` reports 2 errors. Flutter 3.50 also adds ~45 deprecation infos vs CI 3.44.
+
+## 2026-11-25 — Walletify operational fixes
+
+- Root causes found from runtime evidence: (1) `flutter analyze` failed on a missing gitignored
+  `lib/firebase_options.dart`, hidden by a 2,000-char output tail full of infos; (2) verification
+  tools rewrote tracked files in the worktree, blamed on the developer; (3) the manager planned
+  against uncommitted files the developer's worktree did not contain; (4) task ids typed as
+  objectives created duplicate tasks; (5) Claude usage limit (429) surfaced without its reset time.
+- Fixed (commits 94f2d6c..HEAD): task-id routing, duplicate-run guard, error-first output digest,
+  side-effect restore, docs-only skip, pre-existing failure baseline, `worktree_files`,
+  `extra_path`, provider fallback, specific block reasons, richer `pos logs`, short decision ids,
+  same-worktree planning, uncommitted-management warning. 165 tests pass.
+- WAL-004: RUN-0005 awaiting the owner's approval (DEC-002); branch
+  `chore/WAL-004-replace-template-readme-with-real-setup-run-0005`. WAL-010/011 cancelled; their
+  runs (RUN-0003/0004) and worktrees kept. Walletify management layer still uncommitted.
