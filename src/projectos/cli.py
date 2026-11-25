@@ -906,6 +906,8 @@ def logs(
         for v in cp.verification:
             if v.get("skipped"):
                 state = f"SKIPPED — {v['skipped']}"
+            elif v.get("preexisting"):
+                state = f"exit {v.get('exit_code')} — {v['preexisting']}"
             elif v.get("restored"):
                 state = "restored tool side effects: " + ", ".join(v["restored"])
             else:

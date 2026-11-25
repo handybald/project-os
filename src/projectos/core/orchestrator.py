@@ -114,6 +114,22 @@ def _ignored(cwd: Path, rel: str) -> bool:
     return proc.returncode == 0
 
 
+_LINECOL = re.compile(r":\d+(:\d+)?")
+_TEST_PREFIX = re.compile(r"^\d\d:\d\d \+\d+(?: ~\d+)?(?: -\d+)?: ")
+
+
+def _norm_diags(text: str, root: str) -> set[str]:
+    """Diagnostic lines normalized for comparison across checkouts (paths, line numbers,
+    test counters removed)."""
+    out = set()
+    for ln in text.splitlines():
+        if not _DIAG_RE.search(ln) or ln.lstrip().startswith("info"):
+            continue
+        ln = _TEST_PREFIX.sub("", ln.replace(root + "/", "").replace(root, "")).strip()
+        out.add(_LINECOL.sub("", ln))
+    return out
+
+
 def _tracked_at(cwd: Path, commit: str, rel: str) -> bool:
     return bool(git.git(cwd, "ls-tree", "--name-only", commit, "--", rel, check=False).strip())
 
@@ -629,7 +645,10 @@ class Orchestrator:
             if (
                 sdef.review
                 and outcome == "review_approved"
-                and any(v.get("exit_code") not in (0, None) for v in self._latest_batch(cp))
+                and any(
+                    v.get("exit_code") not in (0, None) and not v.get("preexisting")
+                    for v in self._latest_batch(cp)
+                )
             ):
                 outcome = "review_rejected"
                 note = "engine override: approval refused because verification failed"
@@ -722,7 +741,17 @@ class Orchestrator:
         if changed:
             lines.append("Changed files: " + ", ".join(changed[:30]))
         passed = [v for v in cp.verification if v.get("exit_code") == 0]
-        failed = [v for v in cp.verification if v.get("exit_code") != 0]
+        pre = [v for v in cp.verification if v.get("preexisting")]
+        failed = [
+            v
+            for v in cp.verification
+            if v.get("exit_code") not in (0, None) and not v.get("preexisting")
+        ]
+        if pre:
+            lines.append(
+                "Pre-existing failures (also fail on base; NOT passed): "
+                + "; ".join(str(v["command"]) for v in pre)
+            )
         lines.append(
             f"Deterministic verification: {len(passed)} passed, {len(failed)} failed"
             + (" — UNVERIFIED" if cp.unverified else "")
@@ -1164,7 +1193,9 @@ class Orchestrator:
         latest = self._latest_batch(cp)
         if role == "developer":
             extra["verification_failures"] = [
-                v for v in latest if v.get("exit_code") not in (0, None)
+                v
+                for v in latest
+                if v.get("exit_code") not in (0, None) and not v.get("preexisting")
             ]
             review = next(
                 (
@@ -1359,8 +1390,14 @@ class Orchestrator:
                     "batch": batch,
                     "log": str(rdir / f"{key}.stdout.log"),
                 }
+                if entry["exit_code"] != 0 and not res.timed_out and cp.base_commit:
+                    pre = await self._preexisting(
+                        proj, cp, argv, res.stdout + res.stderr, v, cancel
+                    )
+                    if pre is not None:
+                        entry["preexisting"] = pre
                 cp.verification.append(entry)
-                if entry["exit_code"] != 0 or res.timed_out:
+                if (entry["exit_code"] != 0 or res.timed_out) and "preexisting" not in entry:
                     failed.append(entry)
         finally:
             restored = self._restore_side_effects(cwd, cp, before)
@@ -1391,6 +1428,59 @@ class Orchestrator:
         cp.unverified = False
         self._emit("test.passed", run, f"{len(commands)} verification command(s) passed")
         return "success", "verification passed"
+
+    async def _preexisting(
+        self,
+        proj: ProjectHandle,
+        cp: Checkpoint,
+        argv: list[str],
+        output: str,
+        v: Any,
+        cancel: asyncio.Event,
+    ) -> str | None:
+        """If the same command also fails on the base commit and this run introduced no new
+        diagnostics, return a note; otherwise None (a real failure). Base results are cached
+        per (base commit, command)."""
+        assert cp.base_commit and cp.worktree
+        key = hashlib.sha256(json.dumps(argv).encode()).hexdigest()[:12]
+        cache = self.app.paths.state_dir / "baselines" / proj.id / cp.base_commit / f"{key}.json"
+        if cache.exists():
+            base = json.loads(cache.read_text(encoding="utf-8"))
+        else:
+            tmp = self.app.paths.worktrees_dir / proj.id / f"baseline-{cp.base_commit[:12]}"
+            if tmp.exists():
+                with contextlib.suppress(GitError):
+                    git.remove_worktree(proj.root, tmp, force=True)
+                shutil.rmtree(tmp, ignore_errors=True)
+            git.git(proj.root, "worktree", "add", "--detach", str(tmp), cp.base_commit)
+            try:
+                self._install_worktree_files(proj, tmp)
+                res = await run_process(
+                    argv,
+                    cwd=tmp,
+                    timeout=v.command_timeout_seconds,
+                    env=scrubbed_env(),
+                    cancel_event=cancel,
+                )
+                base = {
+                    "exit_code": res.exit_code,
+                    "diag": sorted(_norm_diags(res.stdout + res.stderr, str(tmp))),
+                }
+            finally:
+                with contextlib.suppress(GitError):
+                    git.remove_worktree(proj.root, tmp, force=True)
+                shutil.rmtree(tmp, ignore_errors=True)
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps(base), encoding="utf-8")
+        if base.get("exit_code") in (0, None):
+            return None
+        new = _norm_diags(output, str(cp.worktree)) - set(base.get("diag", []))
+        if new:
+            return None
+        return (
+            f"pre-existing failure: also fails on base {cp.base_commit[:10]} with the same "
+            f"diagnostics; no new diagnostics from this run"
+        )
 
     @staticmethod
     def _snapshot(cwd: Path, cp: Checkpoint) -> dict[str, bytes | None]:

@@ -267,3 +267,47 @@ def test_worktree_files_must_be_gitignored(ctx: Ctx) -> None:
         TaskManager(ctx.project).load(ctx.app.store.get_run(rid2)["task_id"]).meta.status
         == TaskStatus.BLOCKED
     )
+
+
+def test_preexisting_failure_does_not_block_but_new_failure_does(ctx: Ctx) -> None:
+    # lint fails on the base commit already (app.py contains 'legacy'); flags new 'TODO' lines.
+    (ctx.repo / "app.py").write_text("print('hi')  # legacy\n")
+    git(ctx.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qam", "legacy")
+    lint = (
+        "import pathlib,sys\nbad=[f'error: {p.name}:1 '+l for p in sorted(pathlib.Path('.')"
+        ".glob('*.py')) for l in p.read_text().splitlines() if 'legacy' in l or 'TODO' in l]"
+        "\nprint('\\n'.join(bad)); sys.exit(1 if bad else 0)"
+    )
+    ctx.configure(lint_commands=[[sys.executable, "-c", lint]])
+    ctx.scenario(
+        {
+            "implementation": [
+                {"status": "success", "summary": "ok", "write_files": {"greet.py": GOOD}}
+            ]
+        }
+    )
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Add greet")
+    assert go(orch, rid) == RunStatus.AWAITING_APPROVAL, ctx.app.store.get_run(rid)["error"]
+    cp = ctx.app.store.run_checkpoint(rid)
+    entry = next(v for v in cp.verification if v.get("command", "").startswith(sys.executable))
+    assert entry["exit_code"] == 1 and "pre-existing" in entry["preexisting"]
+    d = next(x for x in orch.decisions.pending() if x.run_id == rid)
+    assert "Pre-existing failures" in d.context
+    # a new diagnostic introduced by the change is a real failure
+    ctx.scenario(
+        {
+            "implementation": [
+                {
+                    "status": "success",
+                    "summary": "ok",
+                    "write_files": {"greet.py": GOOD + "# TODO\n"},
+                }
+            ],
+            "evaluation": [{"status": "review_approved", "summary": "fine"}],
+        }
+    )
+    rid2 = orch.create_run("demo", "fast", objective="Add greet with todo")
+    go(orch, rid2)
+    tr = ctx.app.store.transitions(rid2)
+    assert not any(t["outcome"] == "review_approved" for t in tr)  # engine refused approval
