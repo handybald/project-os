@@ -68,3 +68,13 @@ Commit Walletify's management layer and cleanup, install Flutter, then start rea
 - WAL-004 (RUN-0005): approved by the owner (DEC-002, old-style approval); README change
   verified-snapshot recorded; awaiting the owner's `pos merge RUN-0005`.
 - 178 tests pass.
+
+## 2026-11-26 — Provider isolation (RUN-0009)
+
+- RUN-0009 was paused as `authentication_required`, but the real cause was a Codex usage limit
+  (stdout `turn.failed`); a user-level Todoist MCP OAuth error in stderr matched the auth regex.
+- Codex/Claude invocations now isolate user integrations via verified CLI flags (see
+  `adapters/providers.py`); allow-list per role with `agents.<role>.options.mcp_allow`.
+  Antigravity has no verified isolation flag (capability `config_isolation: false`).
+- Machine `extra_path` now points at Flutter 3.44.0 (`~/fvm/versions/3.44.0/bin`, CI pin).
+- WAL-012 (RUN-0009): done, awaiting integration (DEC-004); analyze + tests pass on 3.44.0.
