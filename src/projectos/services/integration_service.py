@@ -112,9 +112,12 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
         status = RunStatus(run["status"])
     task = TaskManager(proj).load(run["task_id"]) if run.get("task_id") else None
     # After the gate the run only has its terminal step left (QUEUED until the executor runs it).
-    if status not in (RunStatus.COMPLETED, RunStatus.QUEUED) or (
-        task and task.meta.integration != "approved"
-    ):
+    human_approved = any(
+        d.get("kind") == "approval" and d.get("option") in ("approve", "merge")
+        for d in cp.decisions
+    )
+    approved = human_approved or (task is not None and task.meta.integration == "approved")
+    if status not in (RunStatus.COMPLETED, RunStatus.QUEUED) or not approved:
         raise ConflictError(
             f"{run_id} is {status.value} (integration: "
             f"{task.meta.integration if task else 'n/a'}); only approved runs can be merged"
