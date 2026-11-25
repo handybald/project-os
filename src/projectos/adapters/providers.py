@@ -170,13 +170,12 @@ class ClaudeAdapter(ProviderAdapter):
         if data.get("is_error"):
             msg = str(data.get("result") or data.get("subtype") or "error")
             low = msg.lower()
-            status = (
-                ResultStatus.AUTHENTICATION_REQUIRED
-                if "log" in low and "in" in low
-                else ResultStatus.RATE_LIMITED
-                if "limit" in low
-                else ResultStatus.FAILURE
-            )
+            if data.get("api_error_status") == 429 or "limit" in low:
+                status = ResultStatus.RATE_LIMITED
+            elif data.get("api_error_status") in (401, 403) or ("log" in low and "in" in low):
+                status = ResultStatus.AUTHENTICATION_REQUIRED
+            else:
+                status = ResultStatus.FAILURE
             result = harness_result(status, f"claude reported an error: {msg[:500]}")
         elif isinstance(data.get("structured_output"), dict):
             result = parse_or_invalid(data["structured_output"])

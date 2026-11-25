@@ -48,6 +48,9 @@ ROLE_DOCS: dict[str, list[tuple[str, str]]] = {
     ],
     "qa": [("L2", "proj:Knowledge/Testing.md")],
     "reviewer": [("L1", "ws:Global/Engineering.md"), ("L2", "proj:Knowledge/Architecture.md")],
+    # Evaluating a diff needs the task, plan, diff and verification, not planning documents.
+    "manager_evaluate": [],
+    "knowledge_classify": [("L2", "proj:Overview.md")],
     "knowledge_curator": [
         ("L2", "proj:Knowledge/Architecture.md"),
         ("L2", "proj:Knowledge/Product.md"),
@@ -145,7 +148,9 @@ class ContextBuilder:
             self.project.mgmt, rel
         ), f"project:{self.project.config.project.management_dir}/{rel}"
 
-    def documents(self, role: str, task: Task | None) -> list[ContextDoc]:
+    def documents(
+        self, role: str, task: Task | None, template: str | None = None
+    ) -> list[ContextDoc]:
         docs: list[ContextDoc] = []
         seen: set[str] = set()
 
@@ -157,7 +162,12 @@ class ContextBuilder:
             if d:
                 docs.append(d)
 
-        for layer, spec in [*ALWAYS, *ROLE_DOCS.get(role, [])]:
+        selected = (
+            ROLE_DOCS.get(template, ROLE_DOCS.get(role, []))
+            if template
+            else ROLE_DOCS.get(role, [])
+        )
+        for layer, spec in [*ALWAYS, *selected]:
             resolved = self._resolve(spec)
             if resolved:
                 add(layer, *resolved)
@@ -203,7 +213,7 @@ class ContextBuilder:
         extra: dict[str, Any] | None = None,
         access: str = "read",
     ) -> BuiltContext:
-        docs = self.documents(role, task)
+        docs = self.documents(role, task, template)
         name = f"{template or role}.md.j2"
         tmpl = self.env.get_template(name)
         decisions_dir = self.project.decisions_dir

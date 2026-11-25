@@ -19,8 +19,24 @@
 
 {{ extra.corrective_instructions }}
 {% endif %}
+{% if extra.previous_implementation %}
+### Your previous attempt (this run)
+
+- status: {{ extra.previous_implementation.status }} — {{ extra.previous_implementation.summary }}
+- files changed vs base: {{ extra.previous_implementation.changed_files | join(", ") or "none" }}
+{% endif %}
+{% if extra.worktree_status %}
+### Current worktree state (`git status --short`)
+
+```
+{{ extra.worktree_status }}
+```
+{% endif %}
 {% if extra.verification_failures %}
 ### Failed verification to fix
+
+Diagnostic lines are listed first; full logs are in the Project OS run directory. Fix the
+reported errors themselves; do not edit unrelated configuration to silence checks.
 
 {% for v in extra.verification_failures %}- `{{ v.command }}` exited {{ v.exit_code }}:
 ```

@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fnmatch
 import hashlib
 import json
 import logging
 import os
+import re
+import shutil
 import signal
+import subprocess
 import time
 import uuid
 from datetime import UTC, datetime
@@ -51,10 +55,10 @@ from projectos.integrations import git
 from projectos.models.decision import DecisionOption, DecisionRequest
 from projectos.models.event import Event
 from projectos.models.result import AgentResult, ResultStatus, result_json_schema
-from projectos.models.run import Checkpoint, RunStatus
+from projectos.models.run import TERMINAL_RUN_STATUSES, Checkpoint, RunStatus
 from projectos.models.task import Task, TaskStatus
 from projectos.models.workflow import RETURN, StateDef, WorkflowDef
-from projectos.security import redact
+from projectos.security import redact, safe_join
 from projectos.services.workspace_service import App, ProjectHandle
 from projectos.storage.markdown import atomic_write
 
@@ -93,6 +97,36 @@ def load_workflow(
 def builtin_workflows() -> list[str]:
     root = resources.files("projectos.resources").joinpath("workflows")
     return sorted(p.name[:-5] for p in root.iterdir() if p.name.endswith(".yaml"))
+
+
+_DIAG_RE = re.compile(
+    r"(?i)(\berror\b|\bwarning\b|\bfail(ed|ure)?\b|exception|traceback|assert|"
+    r"\bundefined\b|not found|cannot|could not|\bE\d{3,}\b|^\s*E\s)"
+)
+
+
+def _ignored(cwd: Path, rel: str) -> bool:
+    if _tracked_at(cwd, "HEAD", rel):
+        return False
+    proc = subprocess.run(
+        ["git", "check-ignore", "-q", "--no-index", "--", rel], cwd=cwd, capture_output=True
+    )
+    return proc.returncode == 0
+
+
+def _tracked_at(cwd: Path, commit: str, rel: str) -> bool:
+    return bool(git.git(cwd, "ls-tree", "--name-only", commit, "--", rel, check=False).strip())
+
+
+def digest_output(text: str, limit: int = 3000) -> str:
+    """Diagnostic lines first (errors/failures), then the tail — so a long list of
+    infos or passing tests can never hide the actual failure."""
+    lines = text.splitlines()
+    diag = [ln for ln in lines if _DIAG_RE.search(ln)][:40]
+    tail = "\n".join(lines[-15:])
+    head = "\n".join(diag)
+    out = f"[diagnostic lines]\n{head}\n[last lines]\n{tail}" if diag else tail
+    return out[: limit - 20] + "\n[...truncated]" if len(out) > limit else out
 
 
 def _now() -> str:
@@ -163,6 +197,24 @@ class Orchestrator:
             log.warning("task status not updated: %s", exc)
 
     # ================================================================== creation
+    @staticmethod
+    def _task_ref(proj: ProjectHandle, objective: str) -> str | None:
+        """An objective that is just a task id resolves to that task; an unknown task-like
+        id is rejected before any task is created or provider invoked."""
+        text = objective.strip()
+        m = re.fullmatch(r"([A-Za-z][A-Za-z0-9]{1,7})-(\d{1,6})", text)
+        if not m:
+            return None
+        prefix, num = m.group(1).upper(), int(m.group(2))
+        ref = f"{prefix}-{num:03d}"
+        if prefix != proj.prefix or not (proj.tasks_dir / ref / "task.md").exists():
+            raise NotFoundError(
+                f"{text!r} looks like a task id but no task {ref} exists in {proj.id} "
+                f"(prefix {proj.prefix}). Run an existing task with `--task {proj.prefix}-NNN`, "
+                f"or describe the objective in words."
+            )
+        return ref
+
     def create_run(
         self,
         project_id: str,
@@ -192,8 +244,29 @@ class Orchestrator:
             if existing:
                 return existing
         tm = TaskManager(proj)
+        if not task_id:
+            task_id = self._task_ref(proj, objective)
+            if task_id:
+                objective = ""
         if task_id:
+            task_id = task_id.strip().upper()
             task = tm.load(task_id)
+            active = [
+                r
+                for r in self.store.list_runs(project=project_id, limit=500)
+                if r["task_id"] == task_id and RunStatus(r["status"]) not in TERMINAL_RUN_STATUSES
+            ]
+            if active:
+                r = active[0]
+                hint = {
+                    "paused": f"`pos resume {r['id']}`",
+                    "interrupted": f"`pos resume {r['id']}`",
+                    "awaiting_decision": f"`pos decisions` (run {r['id']})",
+                    "awaiting_approval": f"`pos decisions` (run {r['id']})",
+                }.get(r["status"], f"`pos run status {r['id']}` or `pos cancel {r['id']}`")
+                raise ConflictError(
+                    f"{task_id} already has an active run {r['id']} ({r['status']}); use {hint}"
+                )
             if task.meta.status == TaskStatus.BACKLOG:
                 # Explicitly running a backlog task is the human's go-ahead: promote it.
                 if not task.acceptance_criteria():
@@ -215,22 +288,6 @@ class Orchestrator:
                     f"{task_id} is {task.meta.status}; only backlog, ready or blocked tasks "
                     f"can be run"
                 )
-            active = self.store.list_runs(
-                project=project_id,
-                statuses=[
-                    s.value
-                    for s in RunStatus
-                    if s
-                    not in (
-                        RunStatus.COMPLETED,
-                        RunStatus.FAILED,
-                        RunStatus.CANCELLED,
-                        RunStatus.BLOCKED,
-                    )
-                ],
-            )
-            if any(r["task_id"] == task_id for r in active):
-                raise ConflictError(f"{task_id} already has an active run")
             objective = objective or task.meta.title
         elif wf.creates_task:
             if not objective.strip():
@@ -431,6 +488,9 @@ class Orchestrator:
                 }
             )
         self.store.add_transition(run["id"], cp.state, outcome, target)
+        if outcome == "rejected":
+            who = ", ".join(f"{s.id} → {s.resolved_option} by {s.resolved_by}" for s in statuses)
+            cp.block_reason = f"stopped at {cp.state} by human decision ({who})"
         cp.state = target
         cp.pending_decision_id = None
         cp.gate_return_state = None
@@ -589,6 +649,18 @@ class Orchestrator:
                     return self._block(run_id, cp, wf, note)
             if outcome == "decision_required":
                 cp.gate_return_state = state_name
+            tdef = wf.states[target]
+            if tdef.type == "terminal" and tdef.result != "completed":
+                last = cp.last_results.get(state_name, {})
+                who = (
+                    f" ({last.get('role', sdef.role)} via {last.get('provider')})"
+                    if sdef.type == "agent"
+                    else ""
+                )
+                cp.block_reason = (
+                    f"{state_name}{who} → {outcome}: {note}. Recovery: fix the cause, then "
+                    f"re-run the task (`pos run {run['project']} --task {run.get('task_id')}`)"
+                )
             self.store.add_transition(run_id, state_name, outcome, target)
             cp.state = target
             self.store.update_run(run_id, checkpoint=cp)
@@ -653,8 +725,11 @@ class Orchestrator:
         failed = [v for v in cp.verification if v.get("exit_code") != 0]
         lines.append(
             f"Deterministic verification: {len(passed)} passed, {len(failed)} failed"
-            + (" — NO VERIFICATION COMMANDS CONFIGURED (unverified)" if cp.unverified else "")
+            + (" — UNVERIFIED" if cp.unverified else "")
         )
+        skipped = {v["skipped"] for v in cp.verification if v.get("skipped")}
+        if skipped:
+            lines.append("Verification SKIPPED (not passed): " + "; ".join(sorted(skipped)))
         for name, r in cp.last_results.items():
             if not name.startswith("__"):
                 lines.append(f"{name}: {r.get('status')} — {r.get('summary', '')[:200]}")
@@ -709,7 +784,9 @@ class Orchestrator:
         return self._finish(
             run_id,
             status,
-            None if status == RunStatus.COMPLETED else "workflow reached terminal state " + result,
+            None
+            if status == RunStatus.COMPLETED
+            else cp.block_reason or "workflow reached terminal state " + result,
             cp,
         )
 
@@ -786,6 +863,7 @@ class Orchestrator:
         wt = self.app.paths.worktrees_dir / proj.id / run["id"]
         cp.base_commit = git.create_worktree(proj.root, wt, branch, base)
         cp.worktree, cp.branch = str(wt), branch
+        self._install_worktree_files(proj, wt)
         if run.get("task_id"):
             with contextlib.suppress(Exception):
                 tm = TaskManager(proj)
@@ -863,6 +941,7 @@ class Orchestrator:
                 "project_root": str(proj.root),
                 "call_index": cp.state_visits.get(name, 1) - 1,
                 "scenario_key": name,
+                "review": sdef.review,
             },
         )
         before = self._fingerprint(cwd, cp) if sdef.access == "write" else {}
@@ -878,6 +957,48 @@ class Orchestrator:
             usage=resp.usage,
             error=resp.error,
         )
+        provider_used = assignment.provider
+        if (
+            result.status == ResultStatus.RATE_LIMITED
+            and assignment.fallback
+            and assignment.fallback != assignment.provider
+            and not cancel.is_set()
+        ):
+            # Explicitly configured alternative provider: one bounded retry, recorded.
+            fb = assignment.fallback
+            self._emit(
+                "agent.failed",
+                run,
+                f"{role}: {assignment.provider} rate limited ({result.summary[:160]}); "
+                f"retrying once with fallback {fb}",
+                role=role,
+            )
+            cp.agent_calls += 1
+            key_fb = f"{cp.agent_calls:02d}-{name}-{fb}"
+            inv = self.store.start_invocation(
+                run_id=run["id"],
+                project=proj.id,
+                state=name,
+                role=role,
+                provider=fb,
+                context_manifest=built.manifest(),
+                stdout_path=str(rdir / f"{key_fb}.stdout.log"),
+                stderr_path=str(rdir / f"{key_fb}.stderr.log"),
+            )
+            req.invocation_key, req.model = key_fb, None
+            resp = await get_adapter(fb).invoke(req, cancel)
+            (rdir / "active.pid").unlink(missing_ok=True)
+            result = resp.result
+            provider_used = fb
+            self.store.finish_invocation(
+                inv,
+                status=result.status.value,
+                exit_code=resp.exit_code,
+                session_id=resp.session_id,
+                cost_usd=resp.cost_usd,
+                usage=resp.usage,
+                error=resp.error,
+            )
         if result.status == ResultStatus.INTERRUPTED or cancel.is_set():
             return "__cancelled__", "cancelled"
         if result.status in HARNESS_PAUSE:
@@ -889,9 +1010,16 @@ class Orchestrator:
                     provider=assignment.provider,
                 )
             cp.state_visits[name] -= 1
+            hint = (
+                f"wait for the limit to reset, or set a fallback (`pos workspace configure "
+                f"--fallback {role}=<provider>`), then `pos resume {run['id']}`"
+                if result.status == ResultStatus.RATE_LIMITED
+                else f"log in with the {provider_used} CLI, then `pos resume {run['id']}`"
+            )
             return (
                 "__paused__",
-                f"{result.status.value}: {result.summary} — fix, then `pos resume {run['id']}`",
+                f"{name} ({role} via {provider_used}) {result.status.value}: "
+                f"{result.summary} — {hint}",
             )
         self._emit(
             "agent.completed"
@@ -908,7 +1036,8 @@ class Orchestrator:
             role=role,
         )
         cp.last_results[name] = result.model_dump(mode="json", exclude={"details"}) | {
-            "provider": assignment.provider
+            "provider": provider_used,
+            "role": role,
         }
         if sdef.review or role == "manager":
             # evaluators' details carry corrective instructions for the next developer call
@@ -930,16 +1059,19 @@ class Orchestrator:
                 return "failure", "decision_required without any decision request"
             ids = []
             for prop in result.decision_requests:
+                # Short stable ids (A, B, C…) for CLI and Telegram; agent ids kept in labels.
+                letters = "ABCDEFGHIJKLMNOP"
                 opts = [
                     DecisionOption(
-                        id=o.id[:16] or f"o{i}",
-                        label=o.label[:300],
+                        id=letters[i],
+                        label=(o.label if o.id in (letters[i], "") else f"{o.label} [{o.id}]")[
+                            :300
+                        ],
                         consequences=o.consequences,
                         tradeoffs=o.tradeoffs,
                     )
-                    for i, o in enumerate(prop.options)
+                    for i, o in enumerate(prop.options[: len(letters)])
                 ]
-                opts = self._dedupe_options(opts)
                 opts.append(DecisionOption(id="stop", label="Stop the run", outcome="reject"))
                 d = self.decisions.create(
                     project=proj.id,
@@ -974,6 +1106,26 @@ class Orchestrator:
             seen.add(oid)
             out.append(o.model_copy(update={"id": oid}))
         return out
+
+    @staticmethod
+    def _install_worktree_files(proj: ProjectHandle, wt: Path) -> list[str]:
+        """Place configured gitignored support files (e.g. dummy build config) into a worktree.
+        Targets must be ignored by git so they never enter diffs or commits."""
+        installed = []
+        for target, source in proj.config.git.worktree_files.items():
+            src = safe_join(proj.root, source)
+            dst = safe_join(wt, target)
+            if not _ignored(wt, target):
+                raise PolicyViolation(
+                    f"worktree_files target {target!r} is not gitignored; refusing to place it"
+                )
+            if not src.is_file():
+                log.warning("worktree_files source %s missing; skipped", source)
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+            installed.append(target)
+        return installed
 
     @staticmethod
     def _fingerprint(cwd: Path, cp: Checkpoint) -> dict[str, str]:
@@ -1024,6 +1176,20 @@ class Orchestrator:
             )
             extra["review_findings"] = review.get("findings", []) if review else []
             extra["corrective_instructions"] = review.get("details", "") if review else ""
+            prev = next(
+                (v for k, v in reversed(cp.last_results.items()) if v.get("role") == "developer"),
+                None,
+            )
+            if prev:
+                extra["previous_implementation"] = {
+                    "status": prev.get("status"),
+                    "summary": prev.get("summary"),
+                    "changed_files": prev.get("changed_files", []),
+                }
+            if cp.worktree and cp.base_commit and Path(cp.worktree).exists():
+                extra["worktree_status"] = git.git(
+                    Path(cp.worktree), "status", "--short", check=False
+                )[:3000]
         if role == "reviewer" or (sdef is not None and sdef.review):
             if cp.base_commit and cp.worktree:
                 extra["diff"] = redact(git.diff(Path(cp.worktree), cp.base_commit))
@@ -1128,56 +1294,87 @@ class Orchestrator:
             "test": v.test_commands,
         }
         commands = [c for g in sdef.commands_from for c in groups[g]]
-        if not commands:
+        batch = f"{name}-{cp.state_visits.get(name, 1)}"
+        cwd = Path(cp.worktree) if cp.worktree else proj.root
+
+        def skip(reason: str) -> tuple[str, str]:
             cp.unverified = True
             cp.verification.append(
                 {
                     "state": name,
-                    "command": "(none configured)",
+                    "command": f"(skipped: {reason})",
                     "exit_code": None,
                     "at": _now(),
-                    "batch": f"{name}-{cp.state_visits.get(name, 1)}",
+                    "batch": batch,
+                    "skipped": reason,
                 }
             )
-            return "skipped", "no verification commands configured (unverified)"
-        cwd = Path(cp.worktree) if cp.worktree else proj.root
+            return "skipped", f"verification skipped: {reason} (NOT a pass)"
+
+        if not commands:
+            return skip("no verification commands configured")
+        changed: list[str] = []
+        if cp.worktree and cp.base_commit:
+            changed = git.changed_files(cwd, cp.base_commit)
+            if (
+                v.skip_for_docs_only
+                and changed
+                and all(any(fnmatch.fnmatch(f, pat) for pat in v.docs_patterns) for f in changed)
+            ):
+                return skip("documentation-only change (" + ", ".join(changed[:5]) + ")")
+        before = self._snapshot(cwd, cp)
         rdir = self.run_dir(run["id"])
         failed = []
-        for i, argv in enumerate(commands):
-            key = f"{name}-{cp.state_visits.get(name, 1)}-{i}"
-            res = await run_process(
-                argv,
-                cwd=cwd,
-                timeout=v.command_timeout_seconds,
-                env=scrubbed_env(),
-                stdout_path=rdir / f"{key}.stdout.log",
-                stderr_path=rdir / f"{key}.stderr.log",
-                cancel_event=cancel,
-            )
-            if res.cancelled:
-                return "__cancelled__", "cancelled"
-            if not res.started:
-                # Environment problem, not a code defect: don't spend correction loops on it.
-                return "__blocked__", (
-                    f"verification command {argv[0]!r} could not start ({res.error}); install "
-                    f"it or fix verification commands in .projectos/config.yaml"
+        try:
+            for i, argv in enumerate(commands):
+                key = f"{batch}-{i}"
+                res = await run_process(
+                    argv,
+                    cwd=cwd,
+                    timeout=v.command_timeout_seconds,
+                    env=scrubbed_env(),
+                    stdout_path=rdir / f"{key}.stdout.log",
+                    stderr_path=rdir / f"{key}.stderr.log",
+                    cancel_event=cancel,
                 )
-            tail = redact((res.stdout + res.stderr)[-2000:])
-            entry = {
-                "state": name,
-                "command": " ".join(argv),
-                "argv": argv,
-                "exit_code": res.exit_code if res.started else 127,
-                "timed_out": res.timed_out,
-                "duration": round(res.duration, 2),
-                "output_tail": tail,
-                "at": _now(),
-                "error": res.error,
-                "batch": f"{name}-{cp.state_visits.get(name, 1)}",
-            }
-            cp.verification.append(entry)
-            if entry["exit_code"] != 0 or res.timed_out:
-                failed.append(entry)
+                if res.cancelled:
+                    return "__cancelled__", "cancelled"
+                if not res.started:
+                    # Environment problem, not a code defect: no correction loops.
+                    return "__blocked__", (
+                        f"verification command {argv[0]!r} could not start ({res.error}); "
+                        f"install it (or add its directory to extra_path in machine.yaml) or "
+                        f"fix verification commands in .projectos/config.yaml"
+                    )
+                entry = {
+                    "state": name,
+                    "command": " ".join(argv),
+                    "argv": argv,
+                    "exit_code": res.exit_code,
+                    "timed_out": res.timed_out,
+                    "duration": round(res.duration, 2),
+                    "output_tail": redact(digest_output(res.stdout + "\n" + res.stderr)),
+                    "at": _now(),
+                    "error": res.error,
+                    "batch": batch,
+                    "log": str(rdir / f"{key}.stdout.log"),
+                }
+                cp.verification.append(entry)
+                if entry["exit_code"] != 0 or res.timed_out:
+                    failed.append(entry)
+        finally:
+            restored = self._restore_side_effects(cwd, cp, before)
+            if restored:
+                cp.verification.append(
+                    {
+                        "state": name,
+                        "command": "(restored files changed by verification tools)",
+                        "exit_code": None,
+                        "at": _now(),
+                        "batch": batch,
+                        "restored": restored,
+                    }
+                )
         if failed:
             fp = hashlib.sha256(
                 json.dumps([(f["command"], str(f["output_tail"])[-500:]) for f in failed]).encode()
@@ -1187,12 +1384,53 @@ class Orchestrator:
             limit = effective_execution(self.app.workspace, proj.config).max_identical_failures
             if cp.failure_fingerprints[fp] > limit:
                 return "__blocked__", (
-                    f"identical verification failure repeated {cp.failure_fingerprints[fp]} times"
+                    f"identical verification failure repeated {cp.failure_fingerprints[fp]} "
+                    f"times: {failed[0]['command']}"
                 )
-            return "failure", f"{len(failed)} verification command(s) failed"
+            return "failure", "failed: " + ", ".join(str(f["command"]) for f in failed)
         cp.unverified = False
         self._emit("test.passed", run, f"{len(commands)} verification command(s) passed")
         return "success", "verification passed"
+
+    @staticmethod
+    def _snapshot(cwd: Path, cp: Checkpoint) -> dict[str, bytes | None]:
+        """Contents of files changed vs base before verification (None = absent)."""
+        if not cp.worktree or not cp.base_commit:
+            return {}
+        out: dict[str, bytes | None] = {}
+        for rel in git.changed_files(cwd, cp.base_commit):
+            p = cwd / rel
+            out[rel] = p.read_bytes() if p.is_file() and not p.is_symlink() else None
+        return out
+
+    @staticmethod
+    def _restore_side_effects(
+        cwd: Path, cp: Checkpoint, before: dict[str, bytes | None]
+    ) -> list[str]:
+        """Undo changes verification tools made (lockfiles, generated files): only the
+        agent's changes may form the diff."""
+        if not cp.worktree or not cp.base_commit:
+            return []
+        restored = []
+        for rel in git.changed_files(cwd, cp.base_commit):
+            p = cwd / rel
+            now = p.read_bytes() if p.is_file() and not p.is_symlink() else None
+            if rel in before:
+                if now == before[rel]:
+                    continue
+                if before[rel] is None:
+                    if now is not None:
+                        p.unlink()  # agent had deleted it; a tool recreated it
+                else:
+                    p.write_bytes(before[rel] or b"")
+                restored.append(rel)
+            elif _tracked_at(cwd, cp.base_commit, rel):
+                git.git(cwd, "checkout", cp.base_commit, "--", rel)
+                restored.append(rel)
+            elif p.is_file() and not p.is_symlink():
+                p.unlink()  # new, untracked, created during verification
+                restored.append(rel)
+        return restored
 
     def _policy_state(
         self, run: dict[str, Any], proj: ProjectHandle, pe: PolicyEngine, cp: Checkpoint, name: str

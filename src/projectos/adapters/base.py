@@ -174,6 +174,16 @@ class ProviderAdapter(ABC):
             on_start=req.on_start,
         )
         failure = classify_failure(proc)
+        if (
+            failure is not None
+            and proc.started
+            and not (proc.cancelled or proc.timed_out)
+            and proc.stdout.strip()
+        ):
+            # Prefer the provider's own structured error (e.g. usage-limit reset time).
+            normalized = self.normalize(req, proc)
+            if normalized.result.status not in (ResultStatus.INVALID_OUTPUT, ResultStatus.SUCCESS):
+                failure = normalized.result
         if failure is not None:
             resp = AgentResponse(
                 failure,

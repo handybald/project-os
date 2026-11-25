@@ -81,6 +81,8 @@ class MockAdapter(ProviderAdapter):
         idx = int(req.options.get("call_index", 0))
         if isinstance(seq, list) and seq:
             return dict(seq[min(idx, len(seq) - 1)])
+        if req.options.get("review"):
+            return {"status": "review_approved", "summary": f"Mock {req.role} approval."}
         return dict(
             DEFAULTS.get(req.role, {"status": "success", "summary": f"Mock {req.role} completed."})
         )

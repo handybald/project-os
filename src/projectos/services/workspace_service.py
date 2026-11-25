@@ -69,6 +69,15 @@ def save_machine(paths: RuntimePaths, machine: MachineConfig) -> None:
     )
 
 
+def apply_extra_path(machine: MachineConfig) -> None:
+    """Prepend machine-local tool directories to PATH (idempotent) for all subprocesses."""
+    current = os.environ.get("PATH", "").split(os.pathsep)
+    extra = [str(Path(p).expanduser()) for p in machine.extra_path]
+    missing = [p for p in extra if p not in current]
+    if missing:
+        os.environ["PATH"] = os.pathsep.join([*missing, *current])
+
+
 def resolve_workspace_path(paths: RuntimePaths, explicit: Path | None = None) -> Path | None:
     if explicit:
         return explicit.expanduser().resolve()
@@ -83,11 +92,14 @@ class App:
     def __init__(self, paths: RuntimePaths | None = None, workspace: Path | None = None) -> None:
         self.paths = paths or RuntimePaths.default()
         self._explicit_ws = workspace
+        _ = self.machine  # applies machine extra_path to PATH early
 
     # -------------------------------------------------- configuration
     @cached_property
     def machine(self) -> MachineConfig:
-        return load_machine(self.paths)
+        machine = load_machine(self.paths)
+        apply_extra_path(machine)
+        return machine
 
     @property
     def host_id(self) -> str:

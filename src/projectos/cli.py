@@ -41,7 +41,12 @@ from projectos.paths import RuntimePaths
 from projectos.security import redact
 from projectos.services import project_service, run_service, templating
 from projectos.services import reporting_service as rs
-from projectos.services.workspace_service import App, init_workspace
+from projectos.services.workspace_service import (
+    App,
+    init_workspace,
+    load_machine,
+    save_machine,
+)
 from projectos.storage.markdown import atomic_write
 
 console = Console()
@@ -277,11 +282,27 @@ def workspace_configure(
     provider: list[str] = typer.Option(
         [], "--provider", help="role=provider, e.g. developer=codex (repeatable)"
     ),
+    fallback: list[str] = typer.Option(
+        [], "--fallback", help="role=provider used once when the role's provider is rate limited"
+    ),
     autonomy: int | None = typer.Option(None, min=0, max=3),
     max_concurrent_runs: int | None = typer.Option(None, min=1),
+    path_add: list[str] = typer.Option(
+        [], "--path-add", help="Machine-local dir prepended to PATH for agents/verification."
+    ),
 ) -> None:
     """Update workspace.yaml settings (validated before writing)."""
     a = get_app()
+    if path_add:
+        machine = load_machine(a.paths)
+        for d in path_add:
+            full = str(Path(d).expanduser().resolve())
+            if not Path(full).is_dir():
+                fail(f"{full} is not a directory")
+            if full not in machine.extra_path:
+                machine.extra_path.append(full)
+        save_machine(a.paths, machine)
+        console.print(f"machine extra_path: {machine.extra_path} (restart the daemon)")
     cfg = a.workspace.model_copy(deep=True)
     for spec in provider:
         role, _, prov = spec.partition("=")
@@ -290,7 +311,17 @@ def workspace_configure(
                 f"invalid --provider {spec!r}; roles: {', '.join(ROLES)}; providers: "
                 f"{', '.join(ADAPTERS)}"
             )
-        cfg.agents[role] = AgentAssignment(provider=prov)  # type: ignore[index,arg-type]
+        current = cfg.agents.get(role)  # type: ignore[call-overload]
+        cfg.agents[role] = AgentAssignment(  # type: ignore[index]
+            provider=prov,  # type: ignore[arg-type]
+            fallback=current.fallback if current else None,
+        )
+    for spec in fallback:
+        role, _, prov = spec.partition("=")
+        if role not in ROLES or prov not in ADAPTERS:
+            fail(f"invalid --fallback {spec!r}")
+        current = cfg.agents.get(role) or AgentAssignment()  # type: ignore[call-overload]
+        cfg.agents[role] = current.model_copy(update={"fallback": prov})  # type: ignore[index]
     if autonomy is not None:
         cfg.workspace.default_autonomy_level = autonomy
     if max_concurrent_runs is not None:
@@ -842,21 +873,52 @@ def run_status(run_id: str, as_json: bool = False) -> None:
 def logs(
     run_id: str, full: bool = typer.Option(False, "--full", help="Print agent stdout logs too.")
 ) -> None:
-    """Transitions, invocations, and (optionally) provider output of a run."""
+    """What happened in a run: outcome, steps, agent results, verification, diagnostics."""
     a = get_app()
+    run = a.store.get_run(run_id)
+    cp = Checkpoint.model_validate_json(run["checkpoint"])
+    console.print(
+        f"[bold]{run_id}[/bold] {run['project']} · {run['workflow']} · task "
+        f"{run.get('task_id') or '—'} · [bold]{run['status']}[/bold] at {cp.state}"
+    )
+    if run.get("error"):
+        console.print(f"[yellow]reason:[/yellow] {escape(run['error'])}")
+    console.print("\n[bold]Steps[/bold]")
     for t in a.store.transitions(run_id):
-        console.print(f"{t['at']}  {t['from_state']} --{t['outcome']}--> {t['to_state']}")
+        console.print(f"  {t['at'][11:19]}  {t['from_state']} --{t['outcome']}--> {t['to_state']}")
+    console.print("\n[bold]Agent invocations[/bold]")
+    results = {k: v for k, v in cp.last_results.items() if not k.startswith("__")}
     for inv in a.store.invocations(run_id):
         cost = "unknown" if inv["cost_usd"] is None else f"${inv['cost_usd']:.4f}"
         console.print(
-            f"[dim]invocation {inv['id']}: {inv['state']} {inv['role']} via "
-            f"{inv['provider']} → {inv['status']} (cost {cost})[/dim]"
+            f"  #{inv['id']} {inv['state']} · {inv['role']} via {inv['provider']} → "
+            f"{inv['status']} (cost {cost})"
+            + (f" — {escape(inv['error'])}" if inv.get("error") else "")
         )
         if full and inv.get("stdout_path") and Path(inv["stdout_path"]).exists():
             console.print(
                 Path(inv["stdout_path"]).read_text(encoding="utf-8")[-5000:], markup=False
             )
-    console.print(f"run directory: {a.paths.runs_dir / run_id}")
+    for name, r in results.items():
+        console.print(f"  [dim]{name} (latest): {escape(str(r.get('summary', ''))[:300])}[/dim]")
+    if cp.verification:
+        console.print("\n[bold]Verification (executed by Project OS)[/bold]")
+        for v in cp.verification:
+            if v.get("skipped"):
+                state = f"SKIPPED — {v['skipped']}"
+            elif v.get("restored"):
+                state = "restored tool side effects: " + ", ".join(v["restored"])
+            else:
+                state = f"exit {v.get('exit_code')}"
+            console.print(f"  [{v.get('batch')}] {escape(str(v.get('command')))} → {state}")
+            if v.get("exit_code") not in (0, None) and v.get("output_tail"):
+                console.print(
+                    "\n".join("      " + ln for ln in str(v["output_tail"]).splitlines()[:25]),
+                    markup=False,
+                )
+    if cp.branch:
+        console.print(f"\nbranch {cp.branch} · worktree {cp.worktree}")
+    console.print(f"raw logs: {a.paths.runs_dir / run_id}")
 
 
 @app.command()

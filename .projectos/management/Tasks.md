@@ -5,9 +5,8 @@
 
 - [POS-018](Tasks/POS-018/task.md) — GitHub Actions CI on macOS and Linux (medium)
 
-## Blocked (3)
+## Blocked (2)
 
-- [POS-020](Tasks/POS-020/task.md) — Live validation of the Telegram bot (high)
 - [POS-028](Tasks/POS-028/task.md) — M8 pilot: onboard Finance, Walletify and Shitpost Bot (high)
 - [POS-029](Tasks/POS-029/task.md) — License and publication decision (medium)
 
@@ -29,7 +28,7 @@
 - [POS-033](Tasks/POS-033/task.md) — Wall-clock run deadline including gate waits (low)
 - [POS-037](Tasks/POS-037/task.md) — Install Flutter 3.44 on the Project OS host so Walletify verification runs locally (high)
 
-## Done (21)
+## Done (23)
 
 - [POS-001](Tasks/POS-001/task.md) — Product and architecture baseline (high)
 - [POS-002](Tasks/POS-002/task.md) — Installable package with pos entry point (high)
@@ -49,7 +48,9 @@
 - [POS-016](Tasks/POS-016/task.md) — Telegram remote control core (high)
 - [POS-017](Tasks/POS-017/task.md) — End-to-end CLI demonstration flow (high)
 - [POS-019](Tasks/POS-019/task.md) — Live validation of Codex, Claude and Antigravity adapters (high)
+- [POS-020](Tasks/POS-020/task.md) — Live validation of the Telegram bot (high)
 - [POS-034](Tasks/POS-034/task.md) — Fast/standard/strict workflow profiles (fast default) (high)
 - [POS-035](Tasks/POS-035/task.md) — Repository knowledge consolidation (pos knowledge) (high)
 - [POS-036](Tasks/POS-036/task.md) — Onboard Walletify as first real project (high)
+- [POS-038](Tasks/POS-038/task.md) — Default management directory under .projectos/management (high)
 

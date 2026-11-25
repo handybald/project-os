@@ -268,7 +268,7 @@ class TelegramCore:
         pending = DecisionManager(self.app.store).pending()
         if not pending:
             return [Reply("No pending decisions.")]
-        return [decision_reply(d) for d in pending[:10]]
+        return [decision_reply(d, self.settings.allow_remote_approval) for d in pending[:10]]
 
     async def cmd_decide(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
         if not args:
@@ -276,7 +276,7 @@ class TelegramCore:
         d = DecisionManager(self.app.store).get(args[0])
         if len(args) >= 2:
             return self._decide(ident, d.id, args[1], d.version)
-        return [decision_reply(d)]
+        return [decision_reply(d, self.settings.allow_remote_approval)]
 
     async def cmd_approve(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
         if not args:

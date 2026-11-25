@@ -52,3 +52,4 @@ class Checkpoint(BaseModel):
     verification: list[dict[str, Any]] = Field(default_factory=list)
     unverified: bool = False
     in_flight: str | None = None  # state being executed when the checkpoint was written
+    block_reason: str | None = None  # human-readable cause + recovery for blocked runs

@@ -26,7 +26,7 @@ class Reply:
                     raise ValueError("callback data exceeds Telegram's 64-byte limit")
 
 
-def decision_reply(d: DecisionRequest) -> Reply:
+def decision_reply(d: DecisionRequest, buttons: bool = True) -> Reply:
     lines = [
         f"🔶 {'Approval' if d.kind == 'approval' else 'Decision'} required — {d.id}",
         f"Project: {d.project}"
@@ -47,8 +47,15 @@ def decision_reply(d: DecisionRequest) -> Reply:
         lines.append(line)
     if d.recommendation:
         lines += ["", f"Recommendation: {d.recommendation[:300]}"]
-    buttons = [[(f"{o.id}: {o.label[:28]}", f"dec:{d.id}:{o.id}:{d.version}")] for o in d.options]
-    return Reply("\n".join(lines), buttons)
+    if not buttons:
+        ids = "|".join(o.id for o in d.options)
+        lines += [
+            "",
+            f"Remote approval is disabled. Resolve locally: pos decide {d.id} --option <{ids}>",
+        ]
+        return Reply("\n".join(lines))
+    rows = [[(f"{o.id}: {o.label[:28]}", f"dec:{d.id}:{o.id}:{d.version}")] for o in d.options]
+    return Reply("\n".join(lines), rows)
 
 
 def event_text(e: Event) -> str:

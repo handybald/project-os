@@ -44,6 +44,8 @@ class AgentAssignment(Strict):
     model: str | None = None
     # Free-form provider options (e.g. mock scenario path). Never interpreted as shell.
     options: dict[str, Any] = Field(default_factory=dict)
+    # Provider used once when this one reports a rate/usage limit (explicit opt-in).
+    fallback: ProviderName | None = None
 
 
 class ExecutionSettings(Strict):
@@ -178,6 +180,10 @@ class ProjectInfo(Strict):
 class GitSettings(Strict):
     base_branch: str | None = None  # None = discover
     isolate_worktree: bool = True
+    # Gitignored files a run worktree needs (e.g. dummy build config): {target: source}.
+    # Source is relative to the main checkout (may be local-only or a committed stub).
+    # Targets must be gitignored, so they can never appear in diffs or commits.
+    worktree_files: dict[str, str] = Field(default_factory=dict)
 
 
 class VerificationSettings(Strict):
@@ -187,6 +193,12 @@ class VerificationSettings(Strict):
     lint_commands: list[list[str]] = Field(default_factory=list)
     typecheck_commands: list[list[str]] = Field(default_factory=list)
     command_timeout_seconds: int = Field(default=900, ge=1)
+    # When a run changed only documentation files, skip lint/typecheck/test commands. The run
+    # is then marked "verification skipped (documentation-only)", never "passed".
+    skip_for_docs_only: bool = True
+    docs_patterns: list[str] = Field(
+        default_factory=lambda: ["*.md", "*.markdown", "*.rst", "*.txt", "docs/*", "LICENSE*"]
+    )
 
     @field_validator("test_commands", "lint_commands", "typecheck_commands", mode="before")
     @classmethod
@@ -235,6 +247,8 @@ class MachineConfig(Strict):
     workspace_path: str | None = None
     host_id: str | None = None
     project_paths: dict[str, str] = Field(default_factory=dict)
+    # Directories prepended to PATH for agents and verification (e.g. ~/flutter/bin).
+    extra_path: list[str] = Field(default_factory=list)
 
 
 class RegisteredProject(Strict):

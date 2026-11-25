@@ -8,6 +8,10 @@
 - Otherwise return `review_rejected` and put precise corrective instructions for the Developer in
   `details` (what is wrong, where, what to do). Only request corrections that matter.
 - Project OS refuses approval automatically if verification failed.
+- A skipped verification (e.g. documentation-only change) is NOT a pass: judge the diff itself
+  and say in `summary` that verification was skipped and why.
+- Files a verification tool changed (lockfiles, generated files) are restored by Project OS and
+  are not the Developer's changes; do not ask the Developer to revert them.
 - Add one `verification` item per acceptance criterion with evidence from the diff/test output.
 {% endblock %}
 {% block allowed %}- Read files in the working directory.{% endblock %}
@@ -22,7 +26,7 @@
 
 ### Deterministic verification (executed by Project OS)
 {% if extra.unverified %}_No verification commands are configured for this project._{% endif %}
-{% for v in extra.verification_results %}- `{{ v.command }}` → exit {{ v.exit_code }}{% if v.exit_code not in (0, None) %}
+{% for v in extra.verification_results %}- `{{ v.command }}` → {% if v.skipped %}SKIPPED ({{ v.skipped }}){% elif v.restored %}{{ v.restored | join(", ") }}{% else %}exit {{ v.exit_code }}{% endif %}{% if v.exit_code not in (0, None) %}
 ```
 {{ v.output_tail }}
 ```{% endif %}
