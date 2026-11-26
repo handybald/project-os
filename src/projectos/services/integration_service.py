@@ -151,10 +151,20 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
     info = cp.last_results.get("__integration__", {})
     if not info.get("fingerprint"):
         raise ValidationError(f"{run_id} has no verified snapshot; re-run the task")
-    if git.tree_fingerprint(wt) != info["fingerprint"] or git.head(wt) != info.get("head"):
+    tree = git.tree_fingerprint(wt)
+    if tree != info["fingerprint"] or git.head(wt) != info.get("head"):
+        names = git.git(wt, "diff", "--name-status", info["fingerprint"], tree, check=False).split(
+            "\n"
+        )
+        files = (
+            ", ".join(" ".join(n.split()) for n in names if n.strip()) or "commits on the branch"
+        )
         raise ConflictError(
-            f"{run_id} changed after verification; re-run verification "
-            f"(`pos run {proj.id} --task {run.get('task_id')}`)"
+            f"{run_id}: the worktree changed after verification ({files}) in {wt}. "
+            f"Nothing was merged. Either undo those edits there (e.g. `git -C {wt} checkout -- "
+            f"<file>`) and run `pos merge {run_id}` again, or start a revision "
+            f'(`pos revise {run_id} "<what to change>"`); edits made outside Project OS '
+            f"stay out of the merge"
         )
     # Commit verified-but-uncommitted changes (merge authorization covers the run branch).
     if not git.is_clean(wt):
