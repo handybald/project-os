@@ -79,8 +79,13 @@ def changes(app: App, run_id: str) -> Changes:
             ch.verification.append(f"{v['command']} → exit {v.get('exit_code')}")
     if cp.worktree and cp.base_commit and Path(cp.worktree).exists():
         wt = Path(cp.worktree)
-        ch.files = git.changed_files(wt, cp.base_commit)
-        ch.stat = git.git(wt, "diff", "--stat", cp.base_commit, check=False).strip()
+        # Human edits kept uncommitted are listed separately; they are not part of a merge.
+        kept = {e["path"] for e in (cp.revision or {}).get("external_changes") or []}
+        ch.files = [f for f in git.changed_files(wt, cp.base_commit) if f not in kept]
+        excludes = [f":(exclude,top){p}" for p in sorted(kept)]
+        ch.stat = git.git(
+            wt, "diff", "--stat", cp.base_commit, "--", ".", *excludes, check=False
+        ).strip()
         ch.commits = git.git(
             wt, "log", "--oneline", f"{cp.base_commit}..HEAD", check=False
         ).splitlines()

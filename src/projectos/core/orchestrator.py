@@ -1878,8 +1878,13 @@ class Orchestrator:
                 sha = git.commit_all(
                     wt,
                     f"{run.get('task_id') or run['id']}: "
-                    f"{run['objective'][:60]}\n\nPrepared by Project OS run "
-                    f"{run['id']}.",
+                    + (
+                        f"revision {cp.revision.get('number')}: "
+                        f"{str(cp.revision.get('feedback', '')).splitlines()[0][:60]}"
+                        if cp.revision
+                        else run["objective"][:60]
+                    )
+                    + f"\n\nPrepared by Project OS run {run['id']}.",
                     keep=(cp.revision or {}).get("external_changes"),
                 )
                 info["commit"] = sha

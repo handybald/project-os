@@ -139,6 +139,10 @@ def test_external_human_edits_are_kept_not_committed_or_discarded(ctx: Ctx) -> N
     assert git(wt, "show", "HEAD:run.sh") == FIXED
     assert git(wt, "ls-tree", "HEAD", "run.sh").split()[0] == "100644"
     assert "example.env" in git(wt, "ls-tree", "--name-only", "HEAD")
+    assert git(wt, "log", "-1", "--format=%s").startswith("DEM-001: revision 1: Add -no-snapshot")
+    ch = integ.changes(ctx.app, new)
+    assert "example.env" not in ch.files and "example.env" not in ch.stat
+    assert any("deleted example.env" in e for e in ch.external)
     status = git(wt, "status", "--porcelain")
     assert " D example.env" in status and " M run.sh" in status
     assert os.access(wt / "run.sh", os.X_OK) and not (wt / "example.env").exists()
