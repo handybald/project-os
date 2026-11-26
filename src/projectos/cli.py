@@ -33,7 +33,13 @@ from projectos.core.decision_manager import DecisionManager
 from projectos.core.orchestrator import Orchestrator, builtin_workflows, load_workflow
 from projectos.core.policy_engine import POLICY_CATALOG
 from projectos.core.task_manager import TaskManager
-from projectos.exceptions import ConfigError, DaemonError, ProjectOSError, ValidationError
+from projectos.exceptions import (
+    ConfigError,
+    DaemonError,
+    ProjectOSError,
+    RevisionSuggested,
+    ValidationError,
+)
 from projectos.integrations import hooks, obsidian, secrets
 from projectos.models.run import Checkpoint, RunStatus
 from projectos.models.task import TaskStatus
@@ -717,10 +723,37 @@ def task_set_status(task_id: str, new_status: str) -> None:
 
 
 # =============================================================== runs
-def _start(project: str, workflow: str, objective: str, task: str | None, detach: bool) -> None:
+def _start(
+    project: str,
+    workflow: str,
+    objective: str,
+    task: str | None,
+    detach: bool,
+    independent: bool = False,
+) -> None:
     a = get_app()
     orch = Orchestrator(a)
-    rid = orch.create_run(project, workflow, objective=objective, task_id=task, origin="cli")
+    try:
+        rid = orch.create_run(
+            project,
+            workflow,
+            objective=objective,
+            task_id=task,
+            origin="cli",
+            independent=independent,
+        )
+    except RevisionSuggested as exc:
+        # One question before any agent starts: revise the referenced implementation?
+        if not sys.stdin.isatty():
+            fail(str(exc))
+        console.print(escape(str(exc)))
+        extra = f" and cancel {exc.task_id} (kept, with a reference)" if exc.task_id else ""
+        if not typer.confirm(
+            f'Revise {exc.run_id} with "{exc.feedback[:200]}"{extra}?', default=True
+        ):
+            raise typer.Exit(1) from None
+        _revise(exc.run_id, exc.feedback, "auto", exc.task_id, detach)
+        return
     run = a.store.get_run(rid)
     console.print(
         f"Run [bold]{rid}[/bold] ({workflow}) for {project}"
@@ -767,6 +800,11 @@ def run_cmd(
     detach: bool = typer.Option(
         False, "--detach", help="Queue only; do not execute in the foreground."
     ),
+    independent: bool = typer.Option(
+        False,
+        "--independent",
+        help="Run even though the task refers to another run's implementation.",
+    ),
 ) -> None:
     """Start a run: `pos run <project> "<objective>"` or `pos run <project> --task ID`.
 
@@ -779,13 +817,81 @@ def run_cmd(
         fail("provide an objective or --task")
     a = get_app()
     wf = resolve_workflow(a.workspace, a.project(project).config, profile, workflow)
-    _start(project, wf, objective or "", task, detach)
+    _start(project, wf, objective or "", task, detach, independent)
 
 
 @app.command()
-def plan(project: str, objective: str, detach: bool = typer.Option(False, "--detach")) -> None:
+def plan(
+    project: str,
+    objective: str,
+    detach: bool = typer.Option(False, "--detach"),
+    independent: bool = typer.Option(False, "--independent"),
+) -> None:
     """Planning-only workflow (manager + architect, read-only); the task stays ready."""
-    _start(project, "planning", objective, None, detach)
+    _start(project, "planning", objective, None, detach, independent)
+
+
+def _revise(ref: str, feedback: str, mode: str, replaces: str | None, detach: bool) -> None:
+    from projectos.services import revision_service
+
+    a = get_app()
+    orch = Orchestrator(a)
+    rid = revision_service.revise(
+        a, ref, feedback, actor=_actor(), channel="cli", mode=mode, replaces_task=replaces
+    )
+    run = a.store.get_run(rid)
+    cp = Checkpoint.model_validate_json(run["checkpoint"])
+    rev = cp.revision or {}
+    who = "Developer directly" if rev.get("mode") == "direct" else "via Manager"
+    console.print(
+        f"Revision {rev.get('number')} of {rev.get('of')} → run [bold]{rid}[/bold] "
+        f"({run['workflow']}; {who})"
+        f" · task {run.get('task_id') or '—'} · branch {cp.branch}"
+    )
+    console.print(
+        f"worktree {cp.worktree}" + (" (re-attached)" if rev.get("reattached_worktree") else ""),
+        markup=False,
+    )
+    from projectos.services.revision_service import describe
+
+    for e in rev.get("external_changes") or []:
+        console.print(f"  kept, not made by Project OS: {describe(e)}", markup=False)
+    if replaces:
+        console.print(f"{replaces} cancelled (superseded by {rid})")
+    mode_, _ = run_service.dispatch(a, rid, detach=detach, orch=orch)
+    if mode_ == "daemon":
+        console.print("Submitted to the daemon. Follow with `pos run status " + rid + "`.")
+    elif mode_ == "queued":
+        console.print("Queued. Start the daemon (`pos daemon start`) or `pos resume` later.")
+    else:
+        _print_outcome(a, rid)
+
+
+@app.command()
+def revise(
+    ref: str = typer.Argument(..., help="Run id (or task id) of the implementation to revise."),
+    feedback: str = typer.Argument(..., help="The correction you want."),
+    manager: bool = typer.Option(
+        False, "--manager", help="Let the Manager interpret the feedback first."
+    ),
+    direct: bool = typer.Option(
+        False, "--direct", help="Send the feedback straight to the Developer."
+    ),
+    replaces: str | None = typer.Option(
+        None, "--replaces", help="Cancel this task: it only asked for this correction."
+    ),
+    detach: bool = typer.Option(False, "--detach"),
+) -> None:
+    """Request corrections to an existing implementation (same task, branch and worktree).
+
+    Previous verification and approval are invalidated; the revision is verified again and
+    ends at a new integration request. Works for runs awaiting approval, completed, or rejected
+    (while the branch exists)."""
+    if manager and direct:
+        fail("use either --manager or --direct")
+    _revise(
+        ref, feedback, "manager" if manager else "direct" if direct else "auto", replaces, detach
+    )
 
 
 @app.command()
@@ -1122,6 +1228,16 @@ def changes(
         + (" · [green]merged[/green]" if ch.merged else "")
     )
     console.print(f"branch {ch.branch} → target {ch.target}")
+    if ch.revision:
+        console.print(
+            f"revision {ch.revision.get('number')} of {ch.revision.get('of')}: "
+            f"{ch.revision.get('feedback', '')[:300]}",
+            markup=False,
+        )
+    if ch.superseded_by:
+        console.print(f"[yellow]superseded by revision {ch.superseded_by}[/yellow]")
+    for e in ch.external:
+        console.print(f"  not made by Project OS (uncommitted, not merged): {e}", markup=False)
     if ch.modified_since_verification:
         console.print("[red]worktree changed after verification — merge will be refused[/red]")
     console.print("\n[bold]Commits[/bold]")
@@ -1133,7 +1249,7 @@ def changes(
     if ch.pending_decision:
         console.print(
             f"\nmerge: pos merge {run_id} · approve only: pos approve {ch.pending_decision} · "
-            f"reject: pos reject {run_id}"
+            f'revise: pos revise {run_id} "<feedback>" · reject: pos reject {run_id}'
         )
     elif ch.integration == "approved" and not ch.merged:
         console.print(f"\nmerge: pos merge {run_id}")

@@ -52,6 +52,7 @@ from projectos.exceptions import (
     InvalidTransitionError,
     NotFoundError,
     PolicyViolation,
+    RevisionSuggested,
     ValidationError,
 )
 from projectos.integrations import git
@@ -253,6 +254,7 @@ class Orchestrator:
         task_id: str | None = None,
         origin: str = "cli",
         idempotency_key: str | None = None,
+        independent: bool = False,
     ) -> str:
         proj, pe = self._ctx(project_id)
         wf = load_workflow(workflow_name, proj, self.app.workspace_root)
@@ -338,6 +340,8 @@ class Orchestrator:
             )
             task_id = task.id
             self._emit("task.created", None, f"{task.id} created", project=project_id, task=task.id)
+        if not independent:
+            self._route_revision(proj, task_id, objective)
         run_id = self.store.create_run(
             project=project_id,
             workflow=workflow_name,
@@ -351,6 +355,36 @@ class Orchestrator:
             self._set_task(proj, task_id, TaskStatus.READY, run_id=run_id)
         self._emit("run.queued", self.store.get_run(run_id), f"{run_id} queued ({workflow_name})")
         return run_id
+
+    def _route_revision(self, proj: ProjectHandle, task_id: str | None, objective: str) -> None:
+        """A request that refers to an existing, revisable implementation (e.g. "fix X in
+        RUN-0011") must not start agents in a new, unrelated worktree: they cannot (and must
+        not) write to the other run's worktree. Ask the human to revise that run instead."""
+        from projectos.services.revision_service import referenced_implementation
+
+        text = objective
+        feedback = objective
+        if task_id:
+            task = TaskManager(proj).load(task_id)
+            body = " ".join(
+                task.sections.get(h, "") for h in ("Objective", "Context", "Requirements", "Scope")
+            )
+            text = f"{task.meta.title} {body}"
+            feedback = (task.sections.get("Objective") or task.meta.title).strip()
+        ref = referenced_implementation(self.app, proj, text)
+        if not ref or ref["task"] == task_id:
+            return
+        what = f"{task_id} refers to" if task_id else "This request refers to"
+        raise RevisionSuggested(
+            f"{what} {ref['requested']}, the implementation of {ref['task'] or ref['run']} "
+            f"(branch {ref['branch']}). Agents of a new run cannot change that worktree. "
+            f'To correct it: `pos revise {ref["run"]} "<feedback>"`'
+            + (f" (add `--replaces {task_id}` to cancel {task_id})" if task_id else "")
+            + ". To run it as independent work anyway, add `--independent`.",
+            run_id=ref["run"],
+            task_id=task_id,
+            feedback=feedback,
+        )
 
     # ================================================================== control
     def request_pause(self, run_id: str, actor: str = "cli") -> str:
@@ -412,6 +446,35 @@ class Orchestrator:
         )
         self._emit("run.resumed", self.store.get_run(run_id), f"{run_id} resumed at {state}")
         return f"queued at {state}"
+
+    def supersede(self, run_id: str, by: str, actor: str = "cli") -> None:
+        """Mark an implementation as replaced by a revision run. A pending integration
+        approval is withdrawn (the run stops as cancelled); the branch and worktree stay."""
+        run = self.store.get_run(run_id)
+        cp = Checkpoint.model_validate_json(run["checkpoint"])
+        cp.superseded_by = by
+        self.store.audit(
+            actor=actor,
+            channel=actor,
+            action="run.supersede",
+            target=run_id,
+            allowed=True,
+            detail={"by": by},
+        )
+        if RunStatus(run["status"]) == RunStatus.AWAITING_APPROVAL:
+            self.store.add_transition(run_id, cp.state, "revision_requested", "superseded")
+            cp.pending_decision_id = None
+            self.store.update_run(run_id, checkpoint=cp)
+            self.decisions.cancel_for_run(run_id)
+            self.store.update_run(
+                run_id,
+                status=RunStatus.CANCELLED,
+                checkpoint=cp,
+                error=f"superseded by revision {by}; branch and worktree kept",
+                expected_status=[RunStatus.AWAITING_APPROVAL],
+            )
+        else:
+            self.store.update_run(run_id, checkpoint=cp)
 
     def request_resume(self, run_id: str, actor: str = "cli") -> str:
         run = self.store.get_run(run_id)
@@ -717,6 +780,11 @@ class Orchestrator:
             elif sdef.review and outcome == "review_approved":
                 self._emit("review.approved", run, note)
             target = sdef.transitions.get(outcome)
+            if target is None and outcome == "blocked":
+                # A legitimate block is never relabelled as a failure or retried: stop with
+                # the agent's own reason and recovery.
+                cp.block_reason = self._block_reason(run, cp, state_name, sdef, outcome, note)
+                return self._block(run_id, cp, wf, cp.block_reason)
             if target is None:
                 target = sdef.transitions.get("failure")
                 note = f"outcome {outcome!r} not permitted in {state_name}; treated as failure"
@@ -727,16 +795,7 @@ class Orchestrator:
                 cp.gate_return_state = state_name
             tdef = wf.states[target]
             if tdef.type == "terminal" and tdef.result != "completed":
-                last = cp.last_results.get(state_name, {})
-                who = (
-                    f" ({last.get('role', sdef.role)} via {last.get('provider')})"
-                    if sdef.type == "agent"
-                    else ""
-                )
-                cp.block_reason = (
-                    f"{state_name}{who} → {outcome}: {note}. Recovery: fix the cause, then "
-                    f"re-run the task (`pos run {run['project']} --task {run.get('task_id')}`)"
-                )
+                cp.block_reason = self._block_reason(run, cp, state_name, sdef, outcome, note)
             self.store.add_transition(run_id, state_name, outcome, target)
             cp.state = target
             self.store.update_run(run_id, checkpoint=cp)
@@ -799,6 +858,20 @@ class Orchestrator:
         self, run: dict[str, Any], cp: Checkpoint, proj: ProjectHandle
     ) -> DecisionRequest:
         lines = []
+        if cp.revision:
+            from projectos.services.revision_service import describe
+
+            lines.append(
+                f"Revision {cp.revision.get('number')} of {cp.revision.get('of')} — requested: "
+                f"{str(cp.revision.get('feedback', ''))[:300]}"
+            )
+            ext = cp.revision.get("external_changes") or []
+            if ext:
+                lines.append(
+                    "Not made by Project OS (kept uncommitted in the worktree; not merged unless "
+                    "you commit them yourself; verification ran with them present): "
+                    + "; ".join(describe(e) for e in ext[:10])
+                )
         if cp.branch:
             lines.append(f"Branch: {cp.branch} (worktree {cp.worktree})")
         changed = cp.last_results.get("__integration__", {}).get("changed_files", [])
@@ -820,6 +893,11 @@ class Orchestrator:
             f"Deterministic verification: {len(passed)} passed, {len(failed)} failed"
             + (" — UNVERIFIED" if cp.unverified else "")
         )
+        if any(str(v.get("command", "")).startswith("bash -n ") for v in cp.verification):
+            lines.append(
+                "Shell scripts got a syntax check only (bash -n); it does not run them. "
+                "Human testing of the scripts (e.g. on a device/emulator) is still required."
+            )
         skipped = {v["skipped"] for v in cp.verification if v.get("skipped")}
         if skipped:
             lines.append("Verification SKIPPED (not passed): " + "; ".join(sorted(skipped)))
@@ -829,6 +907,7 @@ class Orchestrator:
                     f"{name} ({r.get('role', '?')} via {r.get('provider', '?')}): "
                     f"{r.get('status')} — {r.get('summary', '')[:200]}"
                 )
+        lines.append(f'Request corrections: pos revise {run["id"]} "<what to change>"')
         return self.decisions.create(
             project=proj.id,
             kind="approval",
@@ -900,6 +979,24 @@ class Orchestrator:
             else cp.block_reason or "workflow reached terminal state " + result,
             cp,
         )
+
+    @staticmethod
+    def _block_reason(
+        run: dict[str, Any], cp: Checkpoint, state: str, sdef: StateDef, outcome: str, note: str
+    ) -> str:
+        last = cp.last_results.get(state, {})
+        who = (
+            f" ({last.get('role', sdef.role)} via {last.get('provider')})"
+            if sdef.type == "agent"
+            else ""
+        )
+        advice = last.get("recommended_next_action") if sdef.type == "agent" else None
+        if run.get("workflow") == "revision" and cp.revision:
+            retry = f'`pos revise {cp.revision.get("of")} "<feedback>"`'
+        else:
+            retry = f"`pos run {run['project']} --task {run.get('task_id')}`"
+        recovery = f"{advice}; then {retry}" if advice else f"fix the cause, then re-run {retry}"
+        return f"{state}{who} → {outcome}: {note}. Recovery: {recovery}"
 
     def _block(self, run_id: str, cp: Checkpoint, wf: WorkflowDef, reason: str) -> RunStatus:
         cp.in_flight = None
@@ -1330,6 +1427,14 @@ class Orchestrator:
             },
             "decisions": [d for d in cp.decisions if d.get("kind") == "decision"],
         }
+        if cp.revision:
+            from projectos.services.revision_service import describe
+
+            extra["revision"] = {
+                **{k: cp.revision.get(k) for k in ("of", "number", "feedback", "by", "mode")},
+                "previous": cp.revision.get("previous", {}),
+                "external": [describe(e) for e in cp.revision.get("external_changes", [])],
+            }
         latest = self._latest_batch(cp)
         if role == "developer":
             extra["verification_failures"] = [
@@ -1482,17 +1587,24 @@ class Orchestrator:
             )
             return "skipped", f"verification skipped: {reason} (NOT a pass)"
 
-        if not commands:
-            return skip("no verification commands configured")
         changed: list[str] = []
         if cp.worktree and cp.base_commit:
             changed = git.changed_files(cwd, cp.base_commit)
-            if (
-                v.skip_for_docs_only
-                and changed
-                and all(any(fnmatch.fnmatch(f, pat) for pat in v.docs_patterns) for f in changed)
-            ):
-                return skip("documentation-only change (" + ", ".join(changed[:5]) + ")")
+        # Changed shell scripts always get a syntax check (`bash -n` parses, never executes).
+        # It does not replace running the script; that remains a human check.
+        commands += [
+            ["bash", "-n", f]
+            for f in changed
+            if f.endswith((".sh", ".bash")) and (cwd / f).is_file() and not (cwd / f).is_symlink()
+        ]
+        if not commands:
+            return skip("no verification commands configured")
+        if (
+            v.skip_for_docs_only
+            and changed
+            and all(any(fnmatch.fnmatch(f, pat) for pat in v.docs_patterns) for f in changed)
+        ):
+            return skip("documentation-only change (" + ", ".join(changed[:5]) + ")")
         before = self._snapshot(cwd, cp)
         rdir = self.run_dir(run["id"])
         failed = []
@@ -1768,6 +1880,7 @@ class Orchestrator:
                     f"{run.get('task_id') or run['id']}: "
                     f"{run['objective'][:60]}\n\nPrepared by Project OS run "
                     f"{run['id']}.",
+                    keep=(cp.revision or {}).get("external_changes"),
                 )
                 info["commit"] = sha
                 self.store.audit(

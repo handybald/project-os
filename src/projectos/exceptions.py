@@ -47,3 +47,13 @@ class ProviderError(ProjectOSError):
 
 class DaemonError(ProjectOSError):
     exit_code = 9
+
+
+class RevisionSuggested(ConflictError):
+    """A run request refers to an existing implementation that should be revised instead."""
+
+    def __init__(self, message: str, *, run_id: str, task_id: str | None, feedback: str) -> None:
+        super().__init__(message)
+        self.run_id = run_id
+        self.task_id = task_id
+        self.feedback = feedback

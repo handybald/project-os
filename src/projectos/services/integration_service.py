@@ -49,6 +49,9 @@ class Changes:
     pending_decision: str | None = None
     modified_since_verification: bool = False
     merged: bool = False
+    revision: dict[str, Any] | None = None
+    superseded_by: str | None = None
+    external: list[str] = field(default_factory=list)  # uncommitted, not made by Project OS
 
 
 def changes(app: App, run_id: str) -> Changes:
@@ -59,6 +62,12 @@ def changes(app: App, run_id: str) -> Changes:
         with contextlib.suppress(Exception):
             ch.integration = TaskManager(proj).load(run["task_id"]).meta.integration
     ch.pending_decision = cp.pending_decision_id
+    ch.superseded_by = cp.superseded_by
+    if cp.revision:
+        from projectos.services.revision_service import describe
+
+        ch.revision = {k: cp.revision.get(k) for k in ("of", "number", "feedback", "by", "at")}
+        ch.external = [describe(e) for e in cp.revision.get("external_changes") or []]
     for v in cp.verification:
         if v.get("skipped"):
             ch.verification.append(f"SKIPPED: {v['skipped']}")
@@ -98,6 +107,11 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
     orch = Orchestrator(app)
     if not cp.branch or not cp.worktree or not cp.base_commit:
         raise ValidationError(f"{run_id} has no run branch to merge")
+    if cp.superseded_by:
+        raise ConflictError(
+            f"{run_id} was superseded by revision {cp.superseded_by}; its approval no longer "
+            f"applies (`pos changes {cp.superseded_by}`)"
+        )
     status = RunStatus(run["status"])
     if status == RunStatus.AWAITING_APPROVAL and cp.pending_decision_id:
         # `pos merge` is the explicit authorization: resolve the integration gate with it.
@@ -140,6 +154,7 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
             wt,
             f"{run.get('task_id') or run_id}: {run['objective'][:60]}"
             f"\n\nPrepared by Project OS run {run_id}.",
+            keep=(cp.revision or {}).get("external_changes"),
         )
         app.store.audit(
             actor=actor,

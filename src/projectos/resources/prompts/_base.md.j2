@@ -42,6 +42,24 @@ Access level for this invocation: **{{ access }}**{% if access == "read" %} — 
 
 {{ task_text }}
 {% endif %}
+{% if extra.revision %}
+### Revision {{ extra.revision.number }} requested by a human (authoritative)
+
+This task was already implemented in this working directory (run {{ extra.revision.of }}); its
+commits and changes are present. The human inspected it and asks for this correction:
+
+> {{ extra.revision.feedback | replace("\n", "\n> ") }}
+
+- Apply exactly this correction to the existing implementation. Keep all other previous work;
+  do not re-implement the task or start over. `plan.md` describes the original implementation.
+- Previous implementation: {{ extra.revision.previous.summary or "—" }}
+- Files changed so far (vs. base): {{ (extra.revision.previous.changed_files or []) | join(", ") or "none" }}
+{% if extra.revision.previous.commits %}- Commits on this branch: {{ extra.revision.previous.commits | join("; ") }}
+{% endif %}{% if extra.revision.external %}- Uncommitted changes made outside Project OS after the last verification — leave them exactly
+  as they are (do not revert, re-apply or rely on them); the human decides about them:
+{% for e in extra.revision.external %}  - {{ e }}
+{% endfor %}{% endif %}
+{% endif %}
 {% block inputs %}{% endblock %}
 {% if extra.context_snapshot %}
 ### Current Project OS management context (snapshot v{{ extra.context_snapshot.version }})

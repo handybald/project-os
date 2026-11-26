@@ -41,7 +41,7 @@ states:
     access: read
     review: true
     task_status: in_review
-    transitions: {review_approved: documentation, review_rejected: implementation, decision_required: decision_gate, failure: blocked}
+    transitions: {review_approved: documentation, review_rejected: implementation, decision_required: decision_gate, failure: blocked, blocked: blocked}
   documentation:
     type: agent
     role: knowledge_curator

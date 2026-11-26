@@ -7,6 +7,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from projectos.exceptions import GitError
 
@@ -124,6 +125,17 @@ def create_worktree(repo: Path, worktree: Path, branch: str, base: str) -> str:
     return head(worktree)
 
 
+def attach_worktree(repo: Path, worktree: Path, branch: str) -> None:
+    """Check out an existing branch (e.g. a preserved run branch) in a new worktree."""
+    if worktree.exists():
+        raise GitError(f"worktree path already exists: {worktree}")
+    if not branch_exists(repo, branch):
+        raise GitError(f"branch {branch} does not exist")
+    worktree.parent.mkdir(parents=True, exist_ok=True)
+    git(repo, "worktree", "prune")
+    git(repo, "worktree", "add", str(worktree), branch)
+
+
 def remove_worktree(repo: Path, worktree: Path, *, force: bool = False) -> None:
     args = ["worktree", "remove"]
     if force:
@@ -143,8 +155,63 @@ def diff(worktree: Path, base_commit: str, max_bytes: int = 200_000) -> str:
     return out if len(out) <= max_bytes else out[:max_bytes] + "\n[diff truncated]\n"
 
 
-def commit_all(worktree: Path, message: str) -> str | None:
+def _blob(worktree: Path, rel: str) -> str | None:
+    p = worktree / rel
+    if not p.exists() and not p.is_symlink():
+        return None
+    return git(worktree, "hash-object", "--no-filters", "--", rel).strip()
+
+
+def _head_mode(worktree: Path, rel: str) -> str | None:
+    out = git(worktree, "ls-tree", "HEAD", "--", rel, check=False).split()
+    return out[0] if out else None
+
+
+def uncommitted_changes(worktree: Path) -> list[dict[str, Any]]:
+    """Uncommitted changes with enough state to recognise them later unchanged:
+    {path, status, mode_only, head_mode, blob}. Ignored files are not included."""
+    out: list[dict[str, Any]] = []
+    raw = git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    entries = raw.split("\0")
+    i = 0
+    while i < len(entries):
+        e = entries[i]
+        i += 1
+        if not e:
+            continue
+        xy, rel = e[:2], e[3:]
+        if "R" in xy or "C" in xy:
+            i += 1  # skip the rename source
+        mode_only = False
+        if xy.strip() == "M":
+            numstat = git(worktree, "diff", "HEAD", "--numstat", "--", rel, check=False).split()
+            mode_only = bool(numstat) and numstat[0] == "0" and numstat[1] == "0"
+        out.append(
+            {
+                "path": rel,
+                "status": xy.strip() or xy,
+                "mode_only": mode_only,
+                "head_mode": _head_mode(worktree, rel),
+                "blob": _blob(worktree, rel),
+            }
+        )
+    return out
+
+
+def commit_all(
+    worktree: Path, message: str, keep: list[dict[str, Any]] | None = None
+) -> str | None:
+    """Commit every change except the `keep` entries (changes made outside Project OS) that are
+    still exactly as recorded; those stay uncommitted in the worktree for the human. A kept
+    mode-only change on a file that was edited since keeps its old mode in the commit."""
     git(worktree, "add", "-A")
+    for k in keep or []:
+        rel = k["path"]
+        if _blob(worktree, rel) == k.get("blob"):
+            git(worktree, "reset", "-q", "--", rel, check=False)
+        elif k.get("mode_only") and k.get("head_mode") in ("100644", "100755"):
+            flag = "+x" if k["head_mode"] == "100755" else "-x"
+            git(worktree, "update-index", f"--chmod={flag}", "--", rel, check=False)
     if not git(worktree, "diff", "--cached", "--name-only").strip():
         return None
     git(

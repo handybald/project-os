@@ -106,6 +106,7 @@ pos runs ; pos logs RUN-0007               # progress, reasons, verification
 pos changes                                # completed changes awaiting integration
 pos changes RUN-0007 [--diff]              # files, diff summary, commits, verification
 pos merge RUN-0007                         # explicit: approve + merge into the target branch
+pos revise RUN-0007 "Add -no-snapshot to the emulator command."  # request corrections
 pos approve DEC-…  /  pos reject RUN-0007  # approve without merging / reject
 pos worktrees ; pos cleanup --completed    # safe cleanup (dry run without --completed)
 ```
@@ -116,8 +117,20 @@ separate (`integration: pending → approved → merged | rejected`). `pos merge
 conflicts, on a checkout that is not on the target branch, on local edits to files the merge
 touches, and on any change made after verification. Nothing is ever pushed.
 
+**Revise** instead of rejecting when the work is close: `pos revise RUN "<feedback>"` keeps the
+task, branch, worktree and commits, records your feedback (task `revisions:`), invalidates the
+previous verification and approval, sends short feedback straight to the Developer (longer or
+multi-point feedback goes through the Manager; force with `--direct`/`--manager`), verifies
+again, and asks for integration approval again. It also works on rejected runs while the branch
+exists (a removed worktree is re-attached). Edits you made yourself in the worktree are kept
+uncommitted and listed — never committed, merged or discarded automatically. A task or request
+that refers to another run's implementation (`… in RUN-0011`) is not started in a new worktree:
+Project OS asks whether to revise that run (`--independent` overrides). Changed shell scripts
+always get a `bash -n` syntax check, which does not replace running them.
+
 Telegram: `/tasks walletify` (▶ buttons run a task), `/runs`, `/logs RUN`, `/changes`,
-`/changes RUN`, `/merge RUN`, `/reject RUN`, `/decisions`. Running, approving and merging remotely
+`/changes RUN`, `/merge RUN`, `/revise RUN <feedback>` (or the ✏️ Revise button, then send the
+feedback as your next message), `/reject RUN`, `/decisions`. Running, approving and merging remotely
 each require their switch: `telegram.allow_remote_execution` (workspace and project),
 `allow_remote_approval`, `allow_remote_merge`.
 

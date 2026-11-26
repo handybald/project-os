@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -86,6 +86,8 @@ class TaskMeta(BaseModel):
     # Integration of the implemented change into the target branch (separate from `status`):
     # pending → approved → merged, or rejected.
     integration: Literal["pending", "approved", "merged", "rejected"] | None = None
+    # Human-requested revisions of the implementation: {n, run, of, feedback, by, at}.
+    revisions: list[dict[str, Any]] = Field(default_factory=list)
 
     @field_validator("id")
     @classmethod

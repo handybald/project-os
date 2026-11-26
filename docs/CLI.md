@@ -17,13 +17,15 @@ Exit codes: 0 ok · 1 generic · 2 config · 3 not found · 4 validation · 5 po
 | `pos tasks [PROJECT] [--status S] [--all]` | list tasks |
 | `pos task show\|create\|validate\|status` | task operations |
 | `pos plan PROJECT "objective"` | planning workflow (read-only) |
-| `pos run PROJECT "objective" [--workflow W] [--detach]` / `pos run PROJECT --task ID` | start a run |
+| `pos run PROJECT "objective" [--workflow W] [--detach] [--independent]` / `pos run PROJECT --task ID` | start a run (asks to revise instead when the request refers to another run's implementation) |
 | `pos run status RUN` / `pos runs` / `pos logs RUN [--full]` | inspect runs |
 | `pos pause\|resume\|cancel RUN` | run control (via daemon if running) |
 | `pos review PROJECT [TASK]` | read-only code-review workflow |
 | `pos ask PROJECT ROLE "question"` | read-only consultation |
 | `pos decisions [--all]` / `pos decision show DEC` | decisions |
 | `pos decide DEC --option ID [--note] [--no-continue]` / `pos approve DEC` | resolve; the run continues |
+| `pos changes [RUN] [--diff]` / `pos merge RUN` / `pos reject RUN` | integration: inspect, merge (never pushes), reject |
+| `pos revise RUN\|TASK "feedback" [--direct\|--manager] [--replaces TASK] [--detach]` | revise an existing implementation on its branch; fresh verification and approval |
 | `pos sync` / `pos dashboard` / `pos obsidian doctor` | vault |
 | `pos daemon start [--foreground] [--no-telegram]\|status\|stop\|logs\|install-service [--dry-run]\|uninstall-service` | daemon |
 | `pos telegram configure [--user-id N] [--store-token] [--allow-remote-execution] [--allow-remote-approval]\|enable\|disable\|status\|doctor` | Telegram |

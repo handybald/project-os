@@ -23,7 +23,7 @@ states:
     access: read
     review: true
     task_status: in_review
-    transitions: {review_approved: integration, review_rejected: documentation, failure: blocked}
+    transitions: {review_approved: integration, review_rejected: documentation, failure: blocked, blocked: blocked}
   integration:
     type: action
     action: prepare_integration

@@ -169,7 +169,12 @@ class TelegramService:
             did = event.data.get("decision")
             if event.type in ("decision.required", "approval.required") and did:
                 with contextlib.suppress(ProjectOSError):
-                    reply = decision_reply(dm.get(str(did)), self.settings.allow_remote_approval)
+                    d = dm.get(str(did))
+                    reply = decision_reply(
+                        d,
+                        self.settings.allow_remote_approval,
+                        revise=self.core._exec_allowed(d.project),
+                    )
             try:
                 for uid in self.settings.allowed_user_ids:
                     await self.transport.send(uid, reply)

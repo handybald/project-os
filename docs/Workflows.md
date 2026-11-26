@@ -38,6 +38,15 @@ satisfy another.
 - `planning`: manager → architect (read-only), task returns to `ready`.
 - `research`, `code-review`, `project-health`: one read-only agent → report → approval.
 - `onboarding`: read-only architect with onboarding prompt → `Reports/Onboarding-Agent-Draft.md`.
+- `revision` (started by `pos revise`): developer applies human feedback on the original run's
+  branch/worktree → verification (repairs ≤ 2) → integration → approval.
+  `revision-managed`: manager plan → developer → verification → manager evaluation → approval,
+  for feedback that needs interpretation. A revision run links to the run it supersedes
+  (`checkpoint.revision.of`, `superseded_by`); the superseded run can no longer be merged.
+
+Every agent state accepts `blocked`: it stops the run with the agent's reason and recommended
+recovery, and is never retried or relabelled as a failure (the engine also applies this to
+custom workflows that omit the transition).
 
 ## Limits
 

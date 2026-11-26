@@ -26,7 +26,18 @@ class Reply:
                     raise ValueError("callback data exceeds Telegram's 64-byte limit")
 
 
-def decision_reply(d: DecisionRequest, buttons: bool = True) -> Reply:
+def decision_reply(d: DecisionRequest, buttons: bool = True, revise: bool = False) -> Reply:
+    """`revise`: offer a Revise button on integration approvals (needs remote execution)."""
+    reply = _decision_reply(d, buttons)
+    if d.kind == "approval" and d.run_id:
+        if revise:
+            reply.buttons.append([("✏️ Revise (request changes)", f"rev:{d.run_id}")])
+        else:
+            reply.text += f'\nRequest changes locally: pos revise {d.run_id} "<feedback>"'
+    return reply
+
+
+def _decision_reply(d: DecisionRequest, buttons: bool = True) -> Reply:
     lines = [
         f"🔶 {'Approval' if d.kind == 'approval' else 'Decision'} required — {d.id}",
         f"Project: {d.project}"

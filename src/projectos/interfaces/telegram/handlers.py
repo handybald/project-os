@@ -8,7 +8,10 @@ audited. Write operations require an explicit project argument and remote permis
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import shlex
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -19,6 +22,7 @@ from projectos.core.task_manager import TaskManager
 from projectos.exceptions import ProjectOSError
 from projectos.interfaces.telegram.auth import Identity, authorize
 from projectos.interfaces.telegram.formatter import Reply, decision_reply
+from projectos.models.run import Checkpoint
 from projectos.models.task import TaskStatus
 from projectos.services import reporting_service as rs
 from projectos.services.workspace_service import App
@@ -38,6 +42,7 @@ HELP = """Project OS remote control
 /changes [run-id] — completed changes awaiting integration, diff summary
 /merge <run-id> — merge an approved run branch (needs allow_remote_merge)
 /reject <run-id> — reject a run's changes
+/revise <run-id> <feedback> — request corrections to an implementation (needs remote execution)
 /report [project] · /health
 /ask <project> <role> <question> — read-only consultation"""
 
@@ -95,6 +100,21 @@ class TelegramCore:
             return replies
         text = text.strip()
         if not text.startswith("/"):
+            pending = self._pending_revision(ident)
+            if pending:
+                # The reply to a Revise button: feedback for that exact run, never a new task.
+                self.app.store.kv_set(self._revise_key(ident), "")
+                self.app.store.audit(
+                    actor=f"tg:{ident.user_id}",
+                    channel="telegram",
+                    action="/revise",
+                    target=pending,
+                    allowed=True,
+                )
+                try:
+                    return await self._revise(ident, pending, text)
+                except ProjectOSError as exc:
+                    return [Reply(f"⚠️ {exc}")]
             return [
                 Reply("Natural-language requests are not supported yet. Use /help for commands.")
             ]
@@ -142,6 +162,8 @@ class TelegramCore:
                     update_id,
                     resolve_workflow(self.app.workspace, proj.config),
                 )
+            if kind == "rev" and len(rest) == 1:
+                return self._ask_revision(ident, rest[0])
             if kind == "chg" and len(rest) == 1:
                 return await self.cmd_changes(ident, rest, update_id)
             if kind == "mrg" and len(rest) == 1:
@@ -186,6 +208,82 @@ class TelegramCore:
                 "remote execution is disabled (telegram.allow_remote_execution "
                 "in workspace and project config)"
             )
+
+    # ------------------------------------------------------------ revisions
+    REVISE_TTL = 15 * 60
+
+    def _revise_key(self, ident: Identity) -> str:
+        return f"telegram:revise:{ident.chat_id}:{ident.user_id}"
+
+    def _pending_revision(self, ident: Identity) -> str | None:
+        raw = self.app.store.kv_get(self._revise_key(ident))
+        if not raw:
+            return None
+        with contextlib.suppress(ValueError, KeyError, TypeError):
+            data = json.loads(raw)
+            if time.time() < float(data["expires"]):
+                return str(data["run"])
+        return None
+
+    def _ask_revision(self, ident: Identity, run_id: str) -> list[Reply]:
+        run = self.app.store.get_run(run_id)
+        self._require_exec(run["project"])
+        self.app.store.kv_set(
+            self._revise_key(ident),
+            json.dumps({"run": run_id, "expires": time.time() + self.REVISE_TTL}),
+        )
+        return [
+            Reply(
+                f"✏️ Revising {run_id} ({run['project']} · {run.get('task_id') or ''}).\n"
+                f"Send the correction you want as your next message (within 15 minutes). "
+                f"It is applied to this implementation's branch, not treated as a new task. "
+                f"/cancelrevise to abort."
+            )
+        ]
+
+    async def _revise(self, ident: Identity, run_id: str, feedback: str) -> list[Reply]:
+        from projectos.services import revision_service
+
+        run = self.app.store.get_run(run_id)
+        self._require_exec(run["project"])
+        rid = await asyncio.to_thread(
+            revision_service.revise,
+            self.app,
+            run_id,
+            feedback,
+            actor=f"tg:{ident.user_id}",
+            channel="telegram",
+        )
+        self.wake()
+        new = self.app.store.get_run(rid)
+        cp = Checkpoint.model_validate_json(new["checkpoint"])
+        rev = cp.revision or {}
+        ext = rev.get("external_changes") or []
+        return [
+            Reply(
+                f"Queued {rid}: revision {rev.get('number')} of {rev.get('of')} "
+                f"({new.get('task_id') or ''}, branch {cp.branch}). "
+                + (
+                    "Developer applies it directly."
+                    if rev.get("mode") == "direct"
+                    else "Manager interprets it first."
+                )
+                + (f"\nKept as is (not made by Project OS): {len(ext)} change(s)." if ext else "")
+                + "\nYou'll get the updated integration request when it is verified.",
+                [[("Pause", f"ctl:pause:{rid}"), ("Cancel", f"ctl:cancel:{rid}")]],
+            )
+        ]
+
+    async def cmd_revise(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
+        if not args:
+            return [Reply("Usage: /revise <run-id> <feedback>")]
+        if len(args) == 1:
+            return self._ask_revision(ident, args[0].upper())
+        return await self._revise(ident, args[0].upper(), " ".join(args[1:]))
+
+    async def cmd_cancelrevise(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
+        self.app.store.kv_set(self._revise_key(ident), "")
+        return [Reply("Revision request discarded.")]
 
     # ------------------------------------------------------------ read commands
     async def cmd_start(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
@@ -313,7 +411,10 @@ class TelegramCore:
         pending = DecisionManager(self.app.store).pending()
         if not pending:
             return [Reply("No pending decisions.")]
-        return [decision_reply(d, self.settings.allow_remote_approval) for d in pending[:10]]
+        return [
+            decision_reply(d, self.settings.allow_remote_approval, self._exec_allowed(d.project))
+            for d in pending[:10]
+        ]
 
     async def cmd_decide(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
         if not args:
@@ -321,7 +422,9 @@ class TelegramCore:
         d = DecisionManager(self.app.store).get(args[0])
         if len(args) >= 2:
             return self._decide(ident, d.id, args[1], d.version)
-        return [decision_reply(d, self.settings.allow_remote_approval)]
+        return [
+            decision_reply(d, self.settings.allow_remote_approval, self._exec_allowed(d.project))
+        ]
 
     async def cmd_approve(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
         if not args:
@@ -443,6 +546,16 @@ class TelegramCore:
         ch = await asyncio.to_thread(integ.changes, self.app, args[0])
         lines = [
             f"{ch.run_id} · {ch.project} · {ch.task_id or ''}",
+            *(
+                [
+                    f"revision {ch.revision.get('number')} of {ch.revision.get('of')}: "
+                    f"{str(ch.revision.get('feedback'))[:200]}"
+                ]
+                if ch.revision
+                else []
+            ),
+            *([f"superseded by {ch.superseded_by}"] if ch.superseded_by else []),
+            *[f"not made by Project OS (uncommitted, not merged): {e}" for e in ch.external[:5]],
             f"integration: {ch.integration or ch.status}" + (" · merged" if ch.merged else ""),
             f"{ch.branch} → {ch.target}",
             "",
@@ -463,10 +576,17 @@ class TelegramCore:
                 row.append(("✅ Merge", f"mrg:{ch.run_id}"))
             if ch.pending_decision and self.settings.allow_remote_approval:
                 row.append(("❌ Reject", f"rej:{ch.run_id}"))
+            if self._exec_allowed(ch.project) and not ch.superseded_by:
+                row.append(("✏️ Revise", f"rev:{ch.run_id}"))
             if row:
                 buttons.append(row)
             else:
-                lines.append(f"\nLocal: pos merge {ch.run_id} · pos reject {ch.run_id}")
+                lines.append(
+                    f'\nLocal: pos merge {ch.run_id} · pos revise {ch.run_id} "<feedback>" '
+                    f"· pos reject {ch.run_id}"
+                )
+        elif not ch.merged and not ch.superseded_by and self._exec_allowed(ch.project):
+            buttons.append([("✏️ Revise", f"rev:{ch.run_id}")])
         return [Reply("\n".join(lines), buttons)]
 
     async def cmd_merge(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:

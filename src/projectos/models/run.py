@@ -55,3 +55,7 @@ class Checkpoint(BaseModel):
     block_reason: str | None = None  # human-readable cause + recovery for blocked runs
     providers: dict[str, str] = Field(default_factory=dict)  # role → provider (affinity)
     context_version: int = 0  # management context snapshot version given to agents
+    # Revision of an earlier run's implementation: {of, number, feedback, by, channel, at,
+    # external_changes, mode}. The revision continues that run's branch and worktree.
+    revision: dict[str, Any] | None = None
+    superseded_by: str | None = None  # later revision run that replaces this implementation
