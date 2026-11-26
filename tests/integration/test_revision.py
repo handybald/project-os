@@ -141,7 +141,8 @@ def test_external_human_edits_are_kept_not_committed_or_discarded(ctx: Ctx) -> N
     assert "example.env" in git(wt, "ls-tree", "--name-only", "HEAD")
     assert git(wt, "log", "-1", "--format=%s").startswith("DEM-001: revision 1: Add -no-snapshot")
     ch = integ.changes(ctx.app, new)
-    assert "example.env" not in ch.files and "example.env" not in ch.stat
+    # Summary = what is committed (example.env was added by the original implementation).
+    assert ch.stat == git(wt, "diff", "--stat", ncp.base_commit or "", "HEAD").strip()
     assert any("deleted example.env" in e for e in ch.external)
     status = git(wt, "status", "--porcelain")
     assert " D example.env" in status and " M run.sh" in status
