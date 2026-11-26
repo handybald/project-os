@@ -95,3 +95,13 @@ Commit Walletify's management layer and cleanup, install Flutter, then start rea
 - Optional `management.checkpoint_commits` (project config, off by default).
 - Validated live on a disposable repo (claude manager + codex developer, nothing committed).
 - RUN-0010 (WAL-013 planning) completed undisturbed; daemon restarted afterwards.
+
+## 2026-11-26 — Revisions from human feedback
+
+- `pos revise RUN|TASK "feedback"` (+ Telegram `/revise`, ✏️ Revise button): linked revision run
+  (`revision` / `revision-managed` workflows) on the original task/branch/worktree; previous
+  verification + approval invalidated; superseded runs cannot be merged; task `revisions:`.
+- Human edits found in a worktree are kept uncommitted and listed (never committed/merged).
+- Requests referring to another run (`RUN-NNNN`) raise `RevisionSuggested` before any agent.
+- Every agent state accepts `blocked` (RUN-0013 failed because evaluation did not).
+- Walletify: WAL-014 cancelled as a workaround; RUN-0011 revised by RUN-0014.
