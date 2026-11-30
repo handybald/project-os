@@ -30,6 +30,7 @@ Exit codes: 0 ok · 1 generic · 2 config · 3 not found · 4 validation · 5 po
 | `pos daemon start [--foreground] [--no-telegram]\|status\|stop\|logs\|install-service [--dry-run]\|uninstall-service` | daemon |
 | `pos telegram configure [--user-id N] [--store-token] [--allow-remote-execution] [--allow-remote-approval]\|enable\|disable\|status\|doctor` | Telegram |
 | `pos providers list` / `pos providers smoke NAME --yes` | adapters; explicit live smoke test |
+| `pos paths grant RUN\|TASK PATH… --reason R [--hours N]` / `pos paths revoke\|list RUN\|TASK` | scoped, expiring authorization for exact protected paths (CI workflows); prohibited paths are refused |
 | `pos migrate [PROJECT] [--dry-run]` | safe template migrations |
 | `pos hooks install\|uninstall [PROJECT]` / `pos hooks run --repo PATH` | validation hook |
 | `pos policies` / `pos workflows` | enforcement catalog; available workflows |

@@ -134,6 +134,18 @@ feedback as your next message), `/reject RUN`, `/decisions`. Running, approving 
 each require their switch: `telegram.allow_remote_execution` (workspace and project),
 `allow_remote_approval`, `allow_remote_merge`.
 
+**Protected paths.** Agents may change code and `<mgmt>/Knowledge/`. CI workflows
+(`.github/workflows/*`) are *protected*: the Manager declares them in the plan
+(`required_path_permissions`, with reasons) and Project OS asks before the Developer starts — a
+normal decision (`pos decide`, or Telegram buttons with `allow_remote_approval`) showing the exact
+paths, reasons and scope. A grant covers those exact paths for that run only (or a task, via
+`pos paths grant WAL-002 .github/workflows/mobile.yml --reason "…"`) and expires with it. An
+undeclared change to a protected path pauses the run at a permission gate (authorize / undo the
+file / stop); the worktree and result are kept and the run continues without repeating the
+implementation. `.git`, `.projectos/` configuration, Project OS records and credential files
+(`.env`, keys, keystores) are *prohibited* and cannot be authorized. A run blocked by the
+earlier behaviour recovers with `pos resume RUN --from implementation`.
+
 ## Using real agents
 
 ```bash

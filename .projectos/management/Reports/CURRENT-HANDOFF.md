@@ -118,3 +118,14 @@ Commit Walletify's management layer and cleanup, install Flutter, then start rea
 - RUN-0015 (WAL-001) resumed at implementation with developer=codex; Codex stopped at the plan's
   reference check and raised DEC-013 (export subtitle `transactions.csv` in
   lib/screens/account_screen.dart:1130; management records) — awaiting the owner.
+
+## 2026-12-01 — Protected-path authorization
+
+- Path policy (`policy_engine.path_policy`): writable / protected (`.github/workflows/*`, needs
+  a scoped human grant) / prohibited (`.git`, `.projectos/` config, engine records, credential
+  files). Grants (`core/path_permissions.py`): exact paths, run- or task-scoped, audited,
+  expire with the run/task or after 7 days; `pos paths grant|revoke|list`.
+- Plan `required_path_permissions` → one permission decision before the Developer starts.
+  Undeclared protected change → permission gate (authorize / undo file / stop) that keeps the
+  worktree and result; continuing does not re-invoke the Developer.
+- Legacy blocks reopen as a gate via `pos resume RUN --from <state>`.

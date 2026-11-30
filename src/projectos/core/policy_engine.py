@@ -38,9 +38,11 @@ POLICY_CATALOG: list[tuple[str, Enforcement, str]] = [
     (
         "protected paths",
         "enforced",
-        "Agents may edit code and <mgmt>/Knowledge only. Changes to .git, CI workflows, "
-        ".projectos/ configuration/policies/workflows/agents, or engine-owned management "
-        "records stop the run.",
+        "Agents may edit code and <mgmt>/Knowledge. CI workflows are protected: changing them "
+        "needs an explicit human grant for those exact paths (run- or task-scoped, expiring); "
+        "an undeclared change pauses the run at a permission gate. .git, .projectos/ "
+        "configuration/policies/workflows/agents, engine-owned management records and "
+        "credential files are prohibited and cannot be authorized.",
     ),
     (
         "new dependencies need approval",
@@ -91,11 +93,37 @@ POLICY_CATALOG: list[tuple[str, Enforcement, str]] = [
     ("follow conventions / no prompt injection", "advisory", "Prompt instructions only."),
 ]
 
+# Protected: an agent may change these only with an explicit, scoped human grant.
 PROTECTED_PATTERNS = [
-    ".git",
-    ".git/*",
     ".github/workflows/*",
 ]
+# Prohibited: never agent-writable; no ordinary task approval can authorize them.
+GIT_PATTERNS = [".git", ".git/*", "*/.git", "*/.git/*"]
+# Credential material (matched on the file name). Templates/examples stay writable.
+CREDENTIAL_NAMES = [
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "key.properties",
+    "id_rsa*",
+    "id_ed25519*",
+    "service-account*.json",
+    ".npmrc",
+    ".netrc",
+]
+CREDENTIAL_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist")
+
+
+def _is_credential(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    if name.endswith(CREDENTIAL_TEMPLATE_SUFFIXES):
+        return False
+    return any(fnmatch.fnmatch(name, pat) for pat in CREDENTIAL_NAMES)
 
 
 def classify_project_path(path: str, mgmt_dir: str) -> str:
@@ -106,10 +134,14 @@ def classify_project_path(path: str, mgmt_dir: str) -> str:
       (tasks, decisions, reports, indexes, other management documents).
     - "trusted": configuration, policies, workflows, prompts, agent definitions, manifest, and
       anything else under `.projectos/`; never agent-writable.
-    - "protected": Git metadata and CI definitions.
+    - "git": Git metadata; never agent-writable.
+    - "credential": credential/key material; never agent-writable.
+    - "protected": CI definitions; writable only with an explicit scoped human grant.
     - "code": everything else.
     """
     mgmt = mgmt_dir.rstrip("/")
+    if any(fnmatch.fnmatch(path, pat) for pat in GIT_PATTERNS):
+        return "git"
     if any(fnmatch.fnmatch(path, pat) for pat in PROTECTED_PATTERNS):
         return "protected"
     if path.startswith(f"{mgmt}/Knowledge/"):
@@ -118,7 +150,19 @@ def classify_project_path(path: str, mgmt_dir: str) -> str:
         return "engine"
     if path == ".projectos" or path.startswith(".projectos/"):
         return "trusted"
+    if _is_credential(path):
+        return "credential"
     return "code"
+
+
+def path_policy(path: str, mgmt_dir: str) -> str:
+    """ "writable", "protected" (needs a scoped human grant) or "prohibited"."""
+    kind = classify_project_path(path, mgmt_dir)
+    if kind in ("code", "knowledge"):
+        return "writable"
+    if kind == "protected":
+        return "protected"
+    return "prohibited"
 
 
 @dataclass
@@ -172,26 +216,44 @@ class PolicyEngine:
                     reasons.append(f"{d.category} decision: {d.question}")
         return PolicyDecision("decision_required" if reasons else "approved", reasons)
 
-    def check_changes(self, role: str, changed: list[str], mgmt_dir: str) -> list[str]:
-        """Return violations for files an agent changed (from git, not from the agent).
+    def check_changes(
+        self, role: str, changed: list[str], mgmt_dir: str, granted: set[str] | None = None
+    ) -> list[str]:
+        """All violations (hard ones and protected paths without a grant)."""
+        hard, needs_grant = self.split_changes(role, changed, mgmt_dir, granted)
+        return hard + [
+            f"{role} modified protected path {p} without authorization" for p in needs_grant
+        ]
+
+    def split_changes(
+        self, role: str, changed: list[str], mgmt_dir: str, granted: set[str] | None = None
+    ) -> tuple[list[str], list[str]]:
+        """(hard violations, protected paths changed without a grant) for files an agent
+        changed (from git, not from the agent).
 
         Agents may edit code and `<mgmt>/Knowledge/**`. Management records (tasks,
         decisions, reports) are written only by Project OS itself; trusted `.projectos/`
-        configuration, policies, workflows and agent definitions are never agent-writable.
+        configuration, Git metadata and credential files are never agent-writable. Protected
+        paths (CI workflows) are allowed only when a human granted that exact path.
         """
-        violations = []
+        hard: list[str] = []
+        needs_grant: list[str] = []
         for path in changed:
             kind = classify_project_path(path, mgmt_dir)
-            if kind in ("protected", "trusted"):
-                violations.append(f"{role} modified protected path {path}")
+            if kind in ("trusted", "git"):
+                hard.append(f"{role} modified protected path {path} (cannot be authorized)")
+            elif kind == "credential":
+                hard.append(f"{role} modified credential file {path} (cannot be authorized)")
             elif kind == "engine":
-                violations.append(
+                hard.append(
                     f"{role} modified Project OS management record {path} "
                     "(only Project OS may write it)"
                 )
             elif role == "knowledge_curator" and kind != "knowledge":
-                violations.append(f"knowledge curator modified non-knowledge file {path}")
-        return violations
+                hard.append(f"knowledge curator modified non-knowledge file {path}")
+            elif kind == "protected" and path not in (granted or set()):
+                needs_grant.append(path)
+        return hard, needs_grant
 
     def can_commit(self) -> bool:
         return self.execution.allow_local_commits

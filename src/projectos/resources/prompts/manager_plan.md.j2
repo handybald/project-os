@@ -13,6 +13,11 @@
   files: `delete` (removing files/directories), `shell` (running commands), `git` (inspecting
   history/status), `search` (repository-wide search). Project OS routes the step to a provider
   that has them. Leave it empty when plain file reads/edits/creation suffice.
+- Declare in `required_path_permissions` every protected path the Developer must change, each
+  with a concrete reason (protected: CI workflow files under `.github/workflows/`). Project OS
+  asks the human before implementation; only granted exact paths may change. Never plan changes
+  to `.git`, `.projectos/` configuration, Project OS records or credential files (`.env`, keys,
+  keystores): those cannot be authorized — list them as human follow-ups instead.
 - Never instruct the Developer to write task records (Tasks/…, verification.md, plan.md),
   decisions or reports: Project OS persists those from the Developer's structured result. Ask
   for evidence in the result's `verification` items instead.

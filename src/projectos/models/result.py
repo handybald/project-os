@@ -72,6 +72,13 @@ class ProposedDecision(BaseModel):
     category: Literal["product", "architecture", "dependency", "security", "other"] = "other"
 
 
+class PathPermission(BaseModel):
+    """A protected path the plan needs to change, and why (see core/path_permissions.py)."""
+
+    path: str
+    reason: str = ""
+
+
 class AgentResult(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -89,6 +96,8 @@ class AgentResult(BaseModel):
     recommended_next_action: str | None = None
     # Planner's declaration of what the implementation needs (see core/capabilities.py).
     required_capabilities: list[str] = Field(default_factory=list)
+    # Planner's declaration of protected paths the implementation must change.
+    required_path_permissions: list[PathPermission] = Field(default_factory=list)
     # Harness-only: capabilities a provider reported as unavailable.
     missing_capabilities: list[str] = Field(default_factory=list)
 
@@ -119,6 +128,7 @@ def result_json_schema() -> dict[str, Any]:
             "decision_requests",
             "recommended_next_action",
             "required_capabilities",
+            "required_path_permissions",
         ],
         "properties": {
             "schema_version": {"type": "integer", "enum": [1]},
@@ -190,6 +200,15 @@ def result_json_schema() -> dict[str, Any]:
                 "items": {
                     "type": "string",
                     "enum": ["read", "edit", "create", "delete", "search", "shell", "git"],
+                },
+            },
+            "required_path_permissions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["path", "reason"],
+                    "properties": {"path": {"type": "string"}, "reason": {"type": "string"}},
                 },
             },
         },

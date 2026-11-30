@@ -61,6 +61,14 @@ commits and changes are present. The human inspected it and asks for this correc
 {% endfor %}{% endif %}
 {% endif %}
 {% block inputs %}{% endblock %}
+{% if extra.path_permissions %}
+### Protected path permissions (set by a human for this run)
+
+{% for p in extra.path_permissions.authorized %}- You MAY change `{{ p }}` (authorized).
+{% endfor %}{% for p in extra.path_permissions.denied %}- You must NOT change `{{ p }}` (denied).
+{% endfor %}All other protected paths (CI workflows, `.git`, `.projectos/` configuration, credential
+files) remain off-limits.
+{% endif %}
 {% if extra.context_snapshot %}
 ### Current Project OS management context (snapshot v{{ extra.context_snapshot.version }})
 

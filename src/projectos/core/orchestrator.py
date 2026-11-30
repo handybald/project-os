@@ -38,10 +38,11 @@ from projectos.config import (
     effective_execution,
 )
 from projectos.core import capabilities, context_snapshot
+from projectos.core import path_permissions as pperm
 from projectos.core.context_builder import ContextBuilder
 from projectos.core.decision_manager import DecisionManager
 from projectos.core.event_bus import EventBus
-from projectos.core.policy_engine import PolicyEngine, classify_project_path
+from projectos.core.policy_engine import PolicyEngine, classify_project_path, path_policy
 from projectos.core.routing import NoCapableProvider, ProviderRouter
 from projectos.core.task_manager import TaskManager
 from projectos.daemon.process_manager import run_process, scrubbed_env
@@ -432,12 +433,21 @@ class Orchestrator:
                 stopped = last["from_state"]
         allowed = {stopped, *wf.states[stopped].transitions.values()} - {RETURN}
         allowed = {s for s in allowed if wf.states[s].type != "terminal"}
+        if cp.permission_gate:  # stopped at a permission gate: continue at its state
+            allowed.add(cp.permission_gate["state"])
         if state not in allowed:
             raise ValidationError(
                 f"{run_id} stopped at {stopped!r}; resume from one of: {', '.join(sorted(allowed))}"
             )
         if cp.worktree and not Path(cp.worktree).exists():
             raise ConflictError(f"{run_id} worktree is gone; re-run the task instead")
+        if state == stopped and self.reopen_permission_gate(run_id):
+            # Blocked on an authorizable protected-path change: ask for a grant and keep the
+            # existing implementation instead of repeating it.
+            if run.get("task_id"):
+                self._set_task(proj, run["task_id"], TaskStatus.IN_PROGRESS, force=True)
+            self._emit("run.resumed", self.store.get_run(run_id), f"{run_id} resumed at {state}")
+            return f"queued at {state}: permission request for protected paths (work kept)"
         cp.state, cp.in_flight, cp.block_reason, cp.pending_decision_id = state, None, None, None
         self.store.add_transition(run_id, stopped, "resumed_by_human", state)
         self.store.update_run(
@@ -727,7 +737,10 @@ class Orchestrator:
                 return self._enter_gate(run_id, cp, state_name, sdef, proj, wf)
 
             visits = cp.state_visits.get(state_name, 0)
-            if sdef.repair_target and visits > 0:
+            gate_continuation = bool(
+                cp.permission_gate and cp.permission_gate.get("state") == state_name
+            )
+            if sdef.repair_target and visits > 0 and not gate_continuation:
                 cp.repair_iterations += 1
                 if cp.repair_iterations > max_repairs:
                     return self._block(run_id, cp, wf, f"repair limit ({max_repairs}) exhausted")
@@ -1111,6 +1124,10 @@ class Orchestrator:
         override = cp.provider_overrides.get(role) or (
             task_meta.providers.get(role) if task_meta else None
         )
+        if sdef.access == "write":
+            gated = self._permission_preflight(run, proj, cp, name, task_meta)
+            if gated is not None:
+                return gated
         required = self._required_capabilities(cp, role, sdef.access)
         try:
             provider = router.choose(
@@ -1359,11 +1376,36 @@ class Orchestrator:
                 cp.last_results[name]["quarantined"] = kept
                 touched = [f for f in touched if f not in records]
                 changed = git.changed_files(cwd, cp.base_commit)
-            violations = pe.check_changes(role, touched, mgmt)
+            hard, needs_grant = pe.split_changes(
+                role, touched, mgmt, self._granted_paths(cp, task_meta)
+            )
             cp.last_results[name]["touched_files"] = touched
             cp.last_results[name]["changed_files"] = changed
-            if violations:
-                return "__blocked__", "policy violation: " + "; ".join(violations)
+            if hard:
+                return "__blocked__", "policy violation: " + "; ".join(hard)
+            if needs_grant:
+                # Possibly legitimate (e.g. CI must change with the code): keep the worktree
+                # and the result, and ask a human instead of terminating the run.
+                self._record_artifacts(run, proj, name, role, result, review=sdef.review)
+                cp.permission_gate = {
+                    "kind": "detected",
+                    "state": name,
+                    "paths": [
+                        {"path": p, "reason": "changed by the Developer; not declared in the plan"}
+                        for p in needs_grant
+                    ],
+                    "decision": None,
+                    "result": {"status": result.status.value, "summary": result.summary},
+                }
+                self.store.audit(
+                    actor=f"{role}:{provider_used}",
+                    channel="engine",
+                    action="path.protected_change",
+                    target=run["id"],
+                    allowed=False,
+                    detail={"files": needs_grant},
+                )
+                return self._ask_permission(run, proj, cp)
         self._record_artifacts(run, proj, name, role, result, review=sdef.review)
 
         if result.status == ResultStatus.DECISION_REQUIRED:
@@ -1408,6 +1450,245 @@ class Orchestrator:
         ):
             return "failure", result.summary
         return result.status.value, result.summary
+
+    # ------------------------------------------------------------------ path permissions
+    @staticmethod
+    def _granted_paths(cp: Checkpoint, task_meta: Any) -> set[str]:
+        task_grants = list(getattr(task_meta, "path_grants", None) or [])
+        task_open = task_meta is not None and task_meta.status not in (
+            TaskStatus.DONE,
+            TaskStatus.CANCELLED,
+        )
+        return pperm.active_paths(cp.path_grants, task_grants, task_open)
+
+    def _permission_preflight(
+        self,
+        run: dict[str, Any],
+        proj: ProjectHandle,
+        cp: Checkpoint,
+        name: str,
+        task_meta: Any,
+    ) -> tuple[str, str] | None:
+        """Before a write step: continue past a resolved permission gate, or ask for the
+        protected-path permissions the plan declared. None = invoke the agent."""
+        mgmt = proj.config.project.management_dir
+        gate = cp.permission_gate
+        if gate and gate.get("state") == name:
+            choice = next((d for d in cp.decisions if d.get("id") == gate.get("decision")), None)
+            if choice is None or choice.get("option") not in ("A", "B"):
+                gate["decision"] = None  # not answered (or stopped earlier): ask again
+                return self._ask_permission(run, proj, cp)
+            return self._apply_permission(run, cp, gate, choice)
+        hard: list[str] = []
+        ask: list[dict[str, str]] = []
+        granted = self._granted_paths(cp, task_meta)
+        for req in pperm.requested(cp.last_results):
+            try:
+                path = pperm.normalize(req["path"])
+            except ValidationError as exc:
+                hard.append(str(exc))
+                continue
+            policy = path_policy(path, mgmt)
+            if policy == "prohibited":
+                hard.append(f"{path} is prohibited and cannot be authorized")
+            elif policy == "protected" and path not in granted and path not in cp.path_denied:
+                ask.append({"path": path, "reason": req["reason"]})
+        if hard:
+            return "__blocked__", (
+                "the plan requires changing prohibited paths: " + "; ".join(hard) + ". Revise "
+                f"the plan (`pos resume {run['id']} --from plan`) or do this change manually"
+            )
+        if ask:
+            cp.permission_gate = {"kind": "preflight", "state": name, "paths": ask}
+            return self._ask_permission(run, proj, cp)
+        return None
+
+    def _ask_permission(
+        self, run: dict[str, Any], proj: ProjectHandle, cp: Checkpoint
+    ) -> tuple[str, str]:
+        gate = cp.permission_gate or {}
+        paths = [p["path"] for p in gate.get("paths", [])]
+        listing = "\n".join(
+            f"- {p['path']} — {p['reason'] or 'no reason given'}" for p in gate["paths"]
+        )
+        scope = f"run {run['id']}" + (f" (task {run['task_id']})" if run.get("task_id") else "")
+        expiry = (
+            f"Scope: these exact paths, {scope} only; the grant ends with the run (at most "
+            f"{pperm.DEFAULT_TTL_HOURS // 24} days). Other protected paths stay blocked."
+        )
+        if gate["kind"] == "detected":
+            question = (
+                f"{run['id']}: the Developer changed protected path(s) "
+                f"{', '.join(paths)}. Authorize the change, undo it, or stop?"
+            )
+            diff = ""
+            if cp.worktree and cp.base_commit:
+                wt = Path(cp.worktree)
+                for p in paths:
+                    if _tracked_at(wt, cp.base_commit, p):
+                        diff += git.git(wt, "diff", cp.base_commit, "--", p, check=False)
+                    else:
+                        f = safe_join(wt, p)
+                        body = f.read_text(errors="replace")[:1500] if f.is_file() else ""
+                        diff += f"new file {p}:\n{body}\n"
+            context = (
+                f"Paths:\n{listing}\n\nChange (secrets redacted):\n"
+                f"{digest_output(redact(diff), 2500)}\n\n{expiry}"
+            )
+            options = [
+                DecisionOption(
+                    id="A",
+                    label="Authorize these exact paths for this run",
+                    consequences="The change stays; verification and integration approval follow.",
+                ),
+                DecisionOption(
+                    id="B",
+                    label="Undo the change to these paths and continue",
+                    consequences="The files return to the base version (a copy is kept in the "
+                    "run directory); the rest of the implementation continues.",
+                ),
+            ]
+        else:
+            question = (
+                f"{run['id']}: the approved plan needs to change protected path(s) "
+                f"{', '.join(paths)}. Authorize before the Developer starts?"
+            )
+            context = f"Requested by the plan:\n{listing}\n\n{expiry}"
+            options = [
+                DecisionOption(
+                    id="A",
+                    label="Authorize these exact paths for this run",
+                    consequences="The Developer may change them; changes are verified and "
+                    "shown for integration approval.",
+                ),
+                DecisionOption(
+                    id="B",
+                    label="Deny: the Developer must not change them",
+                    consequences="Implementation continues without them; a change there stops "
+                    "at this gate again.",
+                ),
+            ]
+        options.append(
+            DecisionOption(id="stop", label="Stop the run (worktree kept)", outcome="reject")
+        )
+        d = self.decisions.create(
+            project=proj.id,
+            run_id=run["id"],
+            task_id=run.get("task_id"),
+            question=question,
+            context=context,
+            options=options,
+            risk="medium",
+            scope=f"run:{run['id']}:paths:{','.join(paths)}",
+            ttl_hours=self.app.workspace.telegram.decision_ttl_hours,
+        )
+        gate["decision"] = d.id
+        cp.permission_gate = gate
+        cp.pending_decision_id = d.id
+        return "decision_required", question
+
+    def _apply_permission(
+        self, run: dict[str, Any], cp: Checkpoint, gate: dict[str, Any], choice: dict[str, Any]
+    ) -> tuple[str, str] | None:
+        paths = [p["path"] for p in gate["paths"]]
+        by = choice.get("by") or "human"
+        if choice["option"] == "A":
+            for p in gate["paths"]:
+                cp.path_grants.append(
+                    pperm.make_grant(
+                        p["path"],
+                        reason=p["reason"],
+                        scope=f"run:{run['id']}",
+                        by=by,
+                        channel="decision",
+                        decision=gate.get("decision"),
+                    )
+                )
+            action = "path.authorize"
+        else:
+            if gate["kind"] == "detected" and cp.worktree and cp.base_commit:
+                self.quarantine(run["id"], Path(cp.worktree), cp.base_commit, paths)
+            else:
+                cp.path_denied = sorted(set(cp.path_denied) | set(paths))
+            action = "path.deny"
+        self.store.audit(
+            actor=by,
+            channel="decision",
+            action=action,
+            target=run["id"],
+            allowed=choice["option"] == "A",
+            detail={"paths": paths, "decision": gate.get("decision"), "kind": gate["kind"]},
+        )
+        cp.permission_gate = None
+        if gate["kind"] == "detected":
+            stored = gate.get("result") or {}
+            if stored.get("status") not in (None, "decision_required"):
+                # Continue with the Developer's existing result: no repeated implementation.
+                if cp.worktree and cp.base_commit:
+                    cp.last_results.setdefault(gate["state"], {})["changed_files"] = (
+                        git.changed_files(Path(cp.worktree), cp.base_commit)
+                    )
+                return str(stored["status"]), str(stored.get("summary", ""))
+        return None
+
+    def reopen_permission_gate(self, run_id: str) -> bool:
+        """For a run blocked (before permission gates existed) because an agent changed a
+        protected path: when every such change is authorizable, turn the block into a
+        permission gate on the existing worktree and result. Returns True when reopened."""
+        run = self.store.get_run(run_id)
+        cp = Checkpoint.model_validate_json(run["checkpoint"])
+        if RunStatus(run["status"]) not in (RunStatus.BLOCKED, RunStatus.FAILED):
+            return False
+        if "modified protected path" not in (run.get("error") or cp.block_reason or ""):
+            return False
+        if not (cp.worktree and cp.base_commit and Path(cp.worktree).exists()):
+            return False
+        proj, pe = self._ctx(run["project"])
+        state = cp.in_flight or cp.state
+        last = cp.last_results.get(state)
+        if not last or last.get("role") is None:
+            return False
+        task_meta = None
+        if run.get("task_id"):
+            with contextlib.suppress(Exception):
+                task_meta = TaskManager(proj).load(run["task_id"]).meta
+        changed = git.changed_files(Path(cp.worktree), cp.base_commit)
+        hard, needs = pe.split_changes(
+            last["role"],
+            changed,
+            proj.config.project.management_dir,
+            self._granted_paths(cp, task_meta),
+        )
+        if hard or not needs:
+            return False
+        cp.permission_gate = {
+            "kind": "detected",
+            "state": state,
+            "paths": [
+                {"path": p, "reason": "changed by the Developer; not declared in the plan"}
+                for p in needs
+            ],
+            "decision": None,
+            "result": {"status": last.get("status"), "summary": last.get("summary", "")},
+        }
+        cp.state, cp.in_flight, cp.block_reason, cp.pending_decision_id = state, None, None, None
+        self.store.add_transition(run_id, "blocked", "permission_gate_reopened", state)
+        self.store.update_run(
+            run_id,
+            status=RunStatus.QUEUED,
+            checkpoint=cp,
+            error="",
+            expected_status=[RunStatus(run["status"])],
+        )
+        self.store.audit(
+            actor="engine",
+            channel="engine",
+            action="path.gate_reopened",
+            target=run_id,
+            allowed=True,
+            detail={"paths": needs},
+        )
+        return True
 
     @staticmethod
     def _required_capabilities(cp: Checkpoint, role: str, access: str) -> set[str]:
@@ -1518,6 +1799,11 @@ class Orchestrator:
                 "external": [describe(e) for e in cp.revision.get("external_changes", [])],
             }
         latest = self._latest_batch(cp)
+        if cp.path_grants or cp.path_denied:
+            extra["path_permissions"] = {
+                "authorized": sorted(pperm.active_paths(cp.path_grants)),
+                "denied": list(cp.path_denied),
+            }
         if role == "developer":
             extra["verification_failures"] = [
                 v

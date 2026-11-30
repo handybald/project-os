@@ -1737,6 +1737,57 @@ def providers_override(
         console.print(f"{target.upper()}: {prov or 'weighted routing'} (applies to its runs)")
 
 
+paths_app = typer.Typer(
+    help="Scoped authorization for protected paths (e.g. CI workflows).", no_args_is_help=True
+)
+app.add_typer(paths_app, name="paths")
+
+
+@paths_app.command("grant")
+def paths_grant(
+    target: str = typer.Argument(..., help="RUN-id (this run) or task id (its runs)."),
+    paths: list[str] = typer.Argument(..., help="Exact repository paths (no patterns)."),
+    reason: str = typer.Option(..., "--reason", "-r", help="Why the change is needed."),
+    hours: int = typer.Option(168, "--hours", help="Expiry (also ends with the run/task)."),
+) -> None:
+    """Allow agents to change specific protected paths for one run or task."""
+    from projectos.services import path_grant_service as pg
+
+    granted = pg.grant(
+        get_app(), target, paths, reason=reason, actor=_actor(), channel="cli", ttl_hours=hours
+    )
+    for g in granted:
+        console.print(f"granted {g['path']} ({g['scope']}, until {g['expires'][:16]})")
+
+
+@paths_app.command("revoke")
+def paths_revoke(
+    target: str = typer.Argument(...),
+    paths: list[str] = typer.Argument(...),
+) -> None:
+    """Remove protected-path grants from a run or task."""
+    from projectos.services import path_grant_service as pg
+
+    n = pg.revoke(get_app(), target, paths, actor=_actor(), channel="cli")
+    console.print(f"{n} grant(s) removed from {target.upper()}")
+
+
+@paths_app.command("list")
+def paths_list(target: str = typer.Argument(...)) -> None:
+    """Protected-path grants of a run or task."""
+    from projectos.services import path_grant_service as pg
+
+    rows = pg.listing(get_app(), target)
+    if not rows:
+        console.print(f"{target.upper()}: no protected-path grants")
+    for g in rows:
+        state = "active" if g["active"] else "expired"
+        console.print(
+            f"{g['path']} · {g['scope']} · {state} until {g['expires'][:16]} · by {g['by']}"
+            f"{' via ' + g['decision'] if g.get('decision') else ''} — {g['reason']}"
+        )
+
+
 @providers_app.command("capabilities")
 def providers_capabilities(as_json: bool = typer.Option(False, "--json")) -> None:
     """Capability matrix per provider and access mode (verified probe or observed table)."""

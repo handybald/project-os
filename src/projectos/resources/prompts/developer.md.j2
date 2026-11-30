@@ -14,6 +14,8 @@
 - Run project tests and linters.{% endblock %}
 {% block forbidden %}- Adding dependencies not approved in the plan or by a human decision.
 - Editing files outside the working directory, or the `.git` directory.
+- Changing CI workflows (`.github/workflows/`) unless authorized below; `.projectos/`
+  configuration or credential files (`.env`, keys, keystores) — never.
 {% endblock %}
 {% block completion %}- `status: success` listing `modified_files` and `verification` items you actually ran
   (with evidence); otherwise `failure`/`blocked` with the reason.{% endblock %}

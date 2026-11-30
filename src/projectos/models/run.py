@@ -63,3 +63,10 @@ class Checkpoint(BaseModel):
     provider_overrides: dict[str, str] = Field(default_factory=dict)
     # role → capabilities learned for this run (plan declaration, provider failures)
     capability_needs: dict[str, list[str]] = Field(default_factory=dict)
+    # Protected-path grants for this run: [{path, reason, scope, by, channel, decision, at,
+    # expires}] (core/path_permissions.py); paths a human refused for this run.
+    path_grants: list[dict[str, Any]] = Field(default_factory=list)
+    path_denied: list[str] = Field(default_factory=list)
+    # Open permission gate: {kind: preflight|detected, state, paths: [{path, reason}],
+    # decision, result: {status, summary}} — the run waits for a human grant.
+    permission_gate: dict[str, Any] | None = None

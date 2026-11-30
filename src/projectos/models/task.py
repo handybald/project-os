@@ -90,6 +90,8 @@ class TaskMeta(BaseModel):
     revisions: list[dict[str, Any]] = Field(default_factory=list)
     # role → provider for runs of this task (human override of weighted routing)
     providers: dict[str, str] = Field(default_factory=dict)
+    # Task-scoped protected-path grants (core/path_permissions.py).
+    path_grants: list[dict[str, Any]] = Field(default_factory=list)
 
     @field_validator("id")
     @classmethod
