@@ -105,3 +105,16 @@ Commit Walletify's management layer and cleanup, install Flutter, then start rea
 - Requests referring to another run (`RUN-NNNN`) raise `RevisionSuggested` before any agent.
 - Every agent state accepts `blocked` (RUN-0013 failed because evaluation did not).
 - Walletify: WAL-014 cancelled as a workaround; RUN-0011 revised by RUN-0014.
+
+## 2026-11-30 — Capability-aware routing
+
+- Capability matrix (`core/capabilities.py`): observed table + live probes per installed version
+  (`pos providers probe NAME --yes`). Probed: codex write = all 8 capabilities; agy 1.5.16 write
+  = read/edit/create/structured only (no shell/delete/git/search).
+- Plan `required_capabilities` filter the pool before WRR; adapter denials →
+  `capability_unavailable` → in-step switch to a capable provider (no Manager call), else block
+  with a `pos resume … --provider` hint. Overrides: `--provider ROLE=PROV` (run/resume),
+  `pos providers override RUN|TASK`, Telegram `/provider`.
+- RUN-0015 (WAL-001) resumed at implementation with developer=codex; Codex stopped at the plan's
+  reference check and raised DEC-013 (export subtitle `transactions.csv` in
+  lib/screens/account_screen.dart:1130; management records) — awaiting the owner.
