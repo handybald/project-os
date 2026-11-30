@@ -145,6 +145,24 @@ pos providers smoke claude --yes           # explicit live check (uses your CLI 
 Agents run through their own authenticated CLIs with read-only modes for analysis roles and
 workspace-write modes for the developer. Project OS never passes "dangerous"/bypass flags.
 
+**Capabilities.** Routing only offers a step to providers that can do it. The matrix
+(`pos providers capabilities`) lists read, edit, create, delete, search, shell, git and
+structured output per provider and mode; a capability counts only when observed with Project
+OS's flags or verified live for the installed version (`pos providers probe codex --yes`, which
+checks the effects in a disposable repo itself). Unknown = unavailable. The Manager's plan
+declares extra needs (`required_capabilities`, e.g. `delete`); weighted selection then runs
+among the capable providers only. If a provider's sandbox denies an action (e.g. Antigravity
+denies shell), the same step continues on another authorized, capable provider — same
+worktree, plan and decisions, no Manager call; if none exists the run blocks with the exact
+recovery command. Per-run/per-task choice without changing global config:
+
+```bash
+pos run walletify --task WAL-001 --provider developer=codex
+pos resume RUN-0015 --from implementation --provider developer=codex
+pos providers override WAL-001 developer=codex     # all runs of a task ('auto' clears)
+```
+Telegram: `/provider RUN-0015 developer=codex` (needs remote execution).
+
 ## Documentation
 
 - [User Guide](docs/UserGuide.md) · [Installation](docs/Installation.md) · [CLI Reference](docs/CLI.md)

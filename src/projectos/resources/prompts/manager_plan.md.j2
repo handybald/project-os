@@ -9,6 +9,10 @@
   "Acceptance criteria".
 - Ask for a decision only for genuine product/architecture choices you cannot resolve from the
   repository.
+- Declare in `required_capabilities` what the Developer will need beyond reading and editing
+  files: `delete` (removing files/directories), `shell` (running commands), `git` (inspecting
+  history/status), `search` (repository-wide search). Project OS routes the step to a provider
+  that has them. Leave it empty when plain file reads/edits/creation suffice.
 - Never instruct the Developer to write task records (Tasks/…, verification.md, plan.md),
   decisions or reports: Project OS persists those from the Developer's structured result. Ask
   for evidence in the result's `verification` items instead.

@@ -109,6 +109,11 @@ class MockAdapter(ProviderAdapter):
                 return AgentResponse(
                     harness_result(ResultStatus.TIMEOUT, f"invocation exceeded {req.timeout}s")
                 )
+        deny = entry.pop("deny", None)
+        if deny:  # simulate a provider whose permissions denied these actions
+            from projectos.adapters.providers import denial_result
+
+            return AgentResponse(denial_result("mock", list(deny), ", ".join(deny)))
         writes = entry.pop("write_files", None) or {}
         written: list[str] = []
         if writes and req.access == "write":
@@ -116,6 +121,9 @@ class MockAdapter(ProviderAdapter):
                 target = safe_join(req.cwd, rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(str(content), encoding="utf-8")
+                written.append(rel)
+            for rel in entry.pop("delete_files", None) or []:
+                safe_join(req.cwd, rel).unlink(missing_ok=True)
                 written.append(rel)
         raw = entry.pop("raw", None)
         entry.setdefault("schema_version", 1)

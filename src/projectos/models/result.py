@@ -24,6 +24,9 @@ class ResultStatus(StrEnum):
     UNSUPPORTED = "unsupported"
     TIMEOUT = "timeout"
     INVALID_OUTPUT = "invalid_output"
+    # The provider could not perform a required kind of operation (e.g. its sandbox denies
+    # shell or file deletion). Recoverable by another capable provider; not a code failure.
+    CAPABILITY_UNAVAILABLE = "capability_unavailable"
 
 
 # Statuses an agent may legitimately report. The rest are produced by the harness.
@@ -84,6 +87,10 @@ class AgentResult(BaseModel):
     new_dependencies: list[str] = Field(default_factory=list)
     decision_requests: list[ProposedDecision] = Field(default_factory=list)
     recommended_next_action: str | None = None
+    # Planner's declaration of what the implementation needs (see core/capabilities.py).
+    required_capabilities: list[str] = Field(default_factory=list)
+    # Harness-only: capabilities a provider reported as unavailable.
+    missing_capabilities: list[str] = Field(default_factory=list)
 
 
 def result_json_schema() -> dict[str, Any]:
@@ -111,6 +118,7 @@ def result_json_schema() -> dict[str, Any]:
             "new_dependencies",
             "decision_requests",
             "recommended_next_action",
+            "required_capabilities",
         ],
         "properties": {
             "schema_version": {"type": "integer", "enum": [1]},
@@ -177,6 +185,13 @@ def result_json_schema() -> dict[str, Any]:
                 },
             },
             "recommended_next_action": {"type": ["string", "null"]},
+            "required_capabilities": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "enum": ["read", "edit", "create", "delete", "search", "shell", "git"],
+                },
+            },
         },
     }
 

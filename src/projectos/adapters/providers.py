@@ -32,7 +32,7 @@ from projectos.adapters.base import (
     parse_or_invalid,
 )
 from projectos.daemon.process_manager import ProcessResult
-from projectos.models.result import ResultStatus
+from projectos.models.result import AgentResult, ResultStatus
 
 FORBIDDEN_FLAGS = (
     "--dangerously-bypass-approvals-and-sandbox",
@@ -110,6 +110,25 @@ def assert_safe(argv: list[str]) -> None:
     for a in argv[1:]:
         if a in FORBIDDEN_FLAGS:
             raise AssertionError(f"refusing to pass dangerous flag {a}")
+
+
+def denial_result(provider: str, actions: list[str], names: str) -> AgentResult:
+    """A provider ended its turn because its permissions denied an action. Denials that map
+    to a capability (shell, delete, git) are recoverable by a capable provider; others (e.g.
+    reading outside the working directory) are boundary violations and stay failures."""
+    from projectos.core.capabilities import capability_for_denial
+
+    caps = sorted({c for a in actions if (c := capability_for_denial(a))})
+    if caps:
+        r = harness_result(
+            ResultStatus.CAPABILITY_UNAVAILABLE,
+            f"{provider} cannot use {', '.join(caps)} here (denied: {names}); no result",
+        )
+        r.missing_capabilities = caps
+        return r
+    return harness_result(
+        ResultStatus.FAILURE, f"{provider} stopped after a denied action ({names}) without a result"
+    )
 
 
 class CodexAdapter(ProviderAdapter):
@@ -265,6 +284,10 @@ class ClaudeAdapter(ProviderAdapter):
             else:
                 status = ResultStatus.FAILURE
             result = harness_result(status, f"claude reported an error: {msg[:500]}")
+        elif not isinstance(data.get("structured_output"), dict) and data.get("permission_denials"):
+            denials = [d for d in data["permission_denials"] if isinstance(d, dict)]
+            tools = [str(d.get("tool_name", "")) for d in denials]
+            result = denial_result("claude", tools, ", ".join(tools))
         elif isinstance(data.get("structured_output"), dict):
             result = parse_or_invalid(data["structured_output"])
         else:
@@ -361,14 +384,12 @@ class AntigravityAdapter(ProviderAdapter):
             return resp(harness_result(classify_message(msg), f"antigravity: {msg}"))
         denied = data.get("denied_actions") or []
         if denied:
+            actions = [
+                str(d.get("action") or d.get("display_name")) for d in denied if isinstance(d, dict)
+            ]
             names = ", ".join(
                 str(d.get("display_name") or d.get("action")) for d in denied if isinstance(d, dict)
             )
-            return resp(
-                harness_result(
-                    ResultStatus.FAILURE,
-                    f"antigravity stopped after a denied action ({names}) without a result",
-                )
-            )
+            return resp(denial_result("antigravity", actions, names))
         reply = data.get("response")
         return resp(parse_or_invalid(reply if isinstance(reply, str) else data))

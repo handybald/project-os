@@ -43,6 +43,7 @@ HELP = """Project OS remote control
 /merge <run-id> — merge an approved run branch (needs allow_remote_merge)
 /reject <run-id> — reject a run's changes
 /revise <run-id> <feedback> — request corrections to an implementation (needs remote execution)
+/provider <run-id|task-id> <role>=<provider> — provider for that run/task only ('auto' clears)
 /report [project] · /health
 /ask <project> <role> <question> — read-only consultation"""
 
@@ -280,6 +281,25 @@ class TelegramCore:
         if len(args) == 1:
             return self._ask_revision(ident, args[0].upper())
         return await self._revise(ident, args[0].upper(), " ".join(args[1:]))
+
+    async def cmd_provider(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
+        from projectos.services import override_service as ov
+
+        if len(args) < 2:
+            return [Reply("Usage: /provider <RUN-id|TASK-id> <role>=<provider> …")]
+        target = args[0].upper()
+        overrides = ov.parse(args[1:])
+        actor = f"tg:{ident.user_id}"
+        if target.startswith("RUN-"):
+            self._require_exec(self.app.store.get_run(target)["project"])
+            cp = ov.set_for_run(self.app, target, overrides, actor=actor, channel="telegram")
+            msg = f"{target}: {cp.provider_overrides or 'weighted routing'}"
+            if self.app.store.get_run(target)["status"] in ("blocked", "failed"):
+                msg += f"\nContinue locally: pos resume {target} --from <state>"
+            return [Reply(msg)]
+        self._require_exec(self.app.project_for_task(target).id)
+        prov = ov.set_for_task(self.app, target, overrides, actor=actor, channel="telegram")
+        return [Reply(f"{target}: {prov or 'weighted routing'} (applies to its runs)")]
 
     async def cmd_cancelrevise(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
         self.app.store.kv_set(self._revise_key(ident), "")

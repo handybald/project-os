@@ -730,9 +730,14 @@ def _start(
     task: str | None,
     detach: bool,
     independent: bool = False,
+    providers: list[str] | None = None,
 ) -> None:
     a = get_app()
     orch = Orchestrator(a)
+    from projectos.services import override_service as ov
+
+    overrides = ov.parse(providers)
+    ov.validate(a, a.project(project), overrides)
     try:
         rid = orch.create_run(
             project,
@@ -754,6 +759,8 @@ def _start(
             raise typer.Exit(1) from None
         _revise(exc.run_id, exc.feedback, "auto", exc.task_id, detach)
         return
+    if overrides:
+        ov.set_for_run(a, rid, overrides, actor=_actor(), channel="cli")
     run = a.store.get_run(rid)
     console.print(
         f"Run [bold]{rid}[/bold] ({workflow}) for {project}"
@@ -805,6 +812,9 @@ def run_cmd(
         "--independent",
         help="Run even though the task refers to another run's implementation.",
     ),
+    provider: list[str] = typer.Option(
+        [], "--provider", help="ROLE=PROVIDER for this run only (e.g. developer=codex)."
+    ),
 ) -> None:
     """Start a run: `pos run <project> "<objective>"` or `pos run <project> --task ID`.
 
@@ -817,7 +827,7 @@ def run_cmd(
         fail("provide an objective or --task")
     a = get_app()
     wf = resolve_workflow(a.workspace, a.project(project).config, profile, workflow)
-    _start(project, wf, objective or "", task, detach, independent)
+    _start(project, wf, objective or "", task, detach, independent, provider)
 
 
 @app.command()
@@ -1075,10 +1085,18 @@ def resume(
     from_state: str | None = typer.Option(
         None, "--from", help="Blocked runs: continue at this state (where it stopped or next)."
     ),
+    provider: list[str] = typer.Option(
+        [], "--provider", help="ROLE=PROVIDER for this run only (e.g. developer=codex)."
+    ),
 ) -> None:
     """Resume a paused/interrupted run, or continue a blocked run with --from STATE."""
     a = get_app()
     orch = Orchestrator(a)
+    if provider:
+        from projectos.services import override_service as ov
+
+        ov.set_for_run(a, run_id, ov.parse(provider), actor=_actor(), channel="cli")
+        console.print(f"{run_id}: providers for this run: {', '.join(provider)}")
     if from_state:
         console.print(f"{run_id}: {orch.resume_from(run_id, from_state, actor=_actor())}")
     elif a.store.get_run(run_id)["status"] != RunStatus.QUEUED.value:
@@ -1698,6 +1716,88 @@ def providers_status(as_json: bool = typer.Option(False, "--json")) -> None:
         "[dim]Remaining subscription quota is not reported by the CLIs and is not "
         "estimated. Reported cost is the provider's figure (notional on "
         "subscriptions).[/dim]"
+    )
+
+
+@providers_app.command("override")
+def providers_override(
+    target: str = typer.Argument(..., help="RUN-id (this run) or task id (its future runs)."),
+    specs: list[str] = typer.Argument(..., help="ROLE=PROVIDER … (PROVIDER 'auto' clears)."),
+) -> None:
+    """Choose a provider for one run or task without changing global configuration."""
+    from projectos.services import override_service as ov
+
+    a = get_app()
+    overrides = ov.parse(specs)
+    if target.upper().startswith("RUN-"):
+        cp = ov.set_for_run(a, target.upper(), overrides, actor=_actor(), channel="cli")
+        console.print(f"{target.upper()}: {cp.provider_overrides or 'weighted routing'}")
+    else:
+        prov = ov.set_for_task(a, target.upper(), overrides, actor=_actor(), channel="cli")
+        console.print(f"{target.upper()}: {prov or 'weighted routing'} (applies to its runs)")
+
+
+@providers_app.command("capabilities")
+def providers_capabilities(as_json: bool = typer.Option(False, "--json")) -> None:
+    """Capability matrix per provider and access mode (verified probe or observed table)."""
+    from projectos.core import capabilities as capmod
+
+    a = get_app()
+    rows: list[dict[str, Any]] = []
+    for name in ADAPTERS:
+        if name == "mock":
+            continue
+        for access in ("read", "write"):
+            caps, source = capmod.capabilities(a.store, name, access)
+            rows.append(
+                {
+                    "provider": name,
+                    "version": capmod.installed_version(name),
+                    "access": access,
+                    "capabilities": sorted(caps),
+                    "source": source,
+                }
+            )
+    if as_json:
+        out_json(rows)
+        return
+    t = Table(title="Provider capabilities (unknown = unavailable)")
+    for col in ("Provider", "Version", "Mode", *capmod.CAPABILITIES, "Source"):
+        t.add_column(col)
+    for r in rows:
+        t.add_row(
+            r["provider"],
+            r["version"] or "not installed",
+            r["access"],
+            *("✓" if c in r["capabilities"] else "·" for c in capmod.CAPABILITIES),
+            r["source"],
+        )
+    console.print(t)
+
+
+@providers_app.command("probe")
+def providers_probe(
+    provider: str,
+    access: str = typer.Option("write", "--access", help="write | read"),
+    yes: bool = typer.Option(False, "--yes", help="Confirm a real (possibly billed) call."),
+    timeout: int = typer.Option(600),
+) -> None:
+    """Verify a provider's capabilities live in a disposable repository (one real call)."""
+    from projectos.core import capabilities as capmod
+
+    if provider not in ADAPTERS or provider == "mock":
+        fail(f"unknown provider {provider!r}")
+    if access not in ("read", "write"):
+        fail("--access must be read or write")
+    if not yes:
+        fail("this makes a real call to the provider CLI (it may consume quota); rerun with --yes")
+    res = capmod.run_probe(get_app().store, provider, access, timeout=timeout)
+    console.print(
+        f"{provider} ({access}): {res['status']}; verified: "
+        f"{', '.join(res.get('caps', [])) or 'none'}; "
+        f"not verified: {', '.join(res['missing']) or 'none'}"
+        + ("" if res["recorded"] else " — NOT recorded (provider unavailable)"),
+        markup=False,
     )
 
 

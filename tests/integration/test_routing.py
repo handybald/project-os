@@ -194,7 +194,9 @@ def test_antigravity_real_output_shapes(tmp_path: Path) -> None:
             }
         ),
     )
-    assert denied.result.status == ResultStatus.FAILURE and "Bash" in denied.result.summary
+    # A denied shell command is a missing capability (recoverable by a capable provider).
+    assert denied.result.status == ResultStatus.CAPABILITY_UNAVAILABLE
+    assert "Bash" in denied.result.summary and denied.result.missing_capabilities == ["shell"]
     argv, stdin = a.build(agy_req(tmp_path), "/bin/agy")
     assert "--sandbox" in argv and "plan" in argv and stdin is None
     assert argv[-1].startswith("Environment note: shell/terminal commands are NOT available")

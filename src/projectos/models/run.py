@@ -59,3 +59,7 @@ class Checkpoint(BaseModel):
     # external_changes, mode}. The revision continues that run's branch and worktree.
     revision: dict[str, Any] | None = None
     superseded_by: str | None = None  # later revision run that replaces this implementation
+    # role → provider chosen by a human for this run (overrides weighted routing)
+    provider_overrides: dict[str, str] = Field(default_factory=dict)
+    # role → capabilities learned for this run (plan declaration, provider failures)
+    capability_needs: dict[str, list[str]] = Field(default_factory=dict)

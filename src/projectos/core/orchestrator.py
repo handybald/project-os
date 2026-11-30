@@ -37,12 +37,12 @@ from projectos.config import (
     effective_approval,
     effective_execution,
 )
-from projectos.core import context_snapshot
+from projectos.core import capabilities, context_snapshot
 from projectos.core.context_builder import ContextBuilder
 from projectos.core.decision_manager import DecisionManager
 from projectos.core.event_bus import EventBus
 from projectos.core.policy_engine import PolicyEngine, classify_project_path
-from projectos.core.routing import ProviderRouter
+from projectos.core.routing import NoCapableProvider, ProviderRouter
 from projectos.core.task_manager import TaskManager
 from projectos.daemon.process_manager import run_process, scrubbed_env
 from projectos.exceptions import (
@@ -421,6 +421,15 @@ class Orchestrator:
         proj, _ = self._ctx(run["project"])
         wf = load_workflow(run["workflow"], proj, self.app.workspace_root)
         stopped = cp.state
+        if wf.states[stopped].type == "terminal":
+            # Stopped by a transition into a terminal state: resume relative to the state
+            # that led there (e.g. evaluation → blocked allows evaluation/implementation).
+            last = next(
+                (t for t in reversed(self.store.transitions(run_id)) if t["to_state"] == stopped),
+                None,
+            )
+            if last and last["from_state"] in wf.states:
+                stopped = last["from_state"]
         allowed = {stopped, *wf.states[stopped].transitions.values()} - {RETURN}
         allowed = {s for s in allowed if wf.states[s].type != "terminal"}
         if state not in allowed:
@@ -1095,7 +1104,28 @@ class Orchestrator:
         role = sdef.role or "developer"
         assignment = effective_agent(self.app.workspace, proj.config, role)
         router = ProviderRouter(self.store)
-        provider = router.choose(role, assignment, affinity=cp.providers.get(role))
+        task_meta = None
+        if run.get("task_id"):
+            with contextlib.suppress(Exception):
+                task_meta = TaskManager(proj).load(run["task_id"]).meta
+        override = cp.provider_overrides.get(role) or (
+            task_meta.providers.get(role) if task_meta else None
+        )
+        required = self._required_capabilities(cp, role, sdef.access)
+        try:
+            provider = router.choose(
+                role,
+                assignment,
+                affinity=cp.providers.get(role),
+                required=required,
+                access=sdef.access,
+                override=override,
+            )
+        except NoCapableProvider as exc:
+            return "__blocked__", (
+                f"{exc}. Recovery: choose a capable provider for this run "
+                f"(`pos resume {run['id']} --from {name} --provider {role}=<provider>`)"
+            )
         cp.providers[role] = provider
         # Every agent of a worktree workflow sees the same tree (the run branch), so the
         # manager never plans against files the developer cannot see.
@@ -1203,17 +1233,58 @@ class Orchestrator:
                 usage=resp.usage,
                 error=resp.error,
             )
-            if result.status != ResultStatus.RATE_LIMITED or cancel.is_set():
+            if cancel.is_set() or result.status not in (
+                ResultStatus.RATE_LIMITED,
+                ResultStatus.CAPABILITY_UNAVAILABLE,
+            ):
                 break
-            until = router.mark_limited(provider, result.summary)
-            nxt = router.choose(role, assignment, exclude=tried)
-            if nxt in tried or not router.usable(nxt):
-                break
+            if result.status == ResultStatus.CAPABILITY_UNAVAILABLE:
+                # Deterministic, provider-specific: no Manager call. Another authorized
+                # provider that has the capability continues the same step, same worktree.
+                recover = (
+                    f"Recovery: `pos resume {run['id']} --from {name} "
+                    f"--provider {role}=<capable provider>` (see `pos providers capabilities`)"
+                )
+                lacking = set(result.missing_capabilities) or {"unknown"}
+                needs = set(cp.capability_needs.get(role, [])) | (lacking - {"unknown"})
+                cp.capability_needs[role] = sorted(needs)
+                required |= needs
+                if override:
+                    return "__blocked__", (
+                        f"{name}: {provider} (chosen for this run) cannot perform this step: "
+                        f"{result.summary}. Recovery: `pos resume {run['id']} --from {name} "
+                        f"--provider {role}=<capable provider>`"
+                    )
+                try:
+                    nxt = router.choose(
+                        role, assignment, exclude=tried, required=required, access=sdef.access
+                    )
+                except NoCapableProvider as exc:
+                    return "__blocked__", f"{result.summary}; {exc}. {recover}"
+                if nxt in tried or not router.usable(nxt):
+                    return "__blocked__", (
+                        f"{result.summary}; no other authorized provider with "
+                        f"{', '.join(sorted(required))} is available. {recover}"
+                    )
+                reason = f"lacks {', '.join(sorted(lacking))}"
+            else:
+                until = router.mark_limited(provider, result.summary)
+                nxt = router.choose(role, assignment, exclude=tried)
+                if nxt in tried or not router.usable(nxt):
+                    break
+                reason = f"rate limited until {until:%Y-%m-%d %H:%M} UTC"
+            self.store.audit(
+                actor="engine",
+                channel="engine",
+                action="provider.switch",
+                target=run["id"],
+                allowed=True,
+                detail={"role": role, "from": provider, "to": nxt, "reason": reason},
+            )
             self._emit(
                 "agent.failed",
                 run,
-                f"{role}: {provider} rate limited until {until:%Y-%m-%d %H:%M} UTC; "
-                f"switching to {nxt}",
+                f"{role}: {provider} {reason}; switching to {nxt}",
                 role=role,
                 provider=provider,
             )
@@ -1337,6 +1408,17 @@ class Orchestrator:
         ):
             return "failure", result.summary
         return result.status.value, result.summary
+
+    @staticmethod
+    def _required_capabilities(cp: Checkpoint, role: str, access: str) -> set[str]:
+        """Base needs of the access mode, plus what the plan declared for implementation and
+        what this run learned from provider failures."""
+        declared: set[str] = set(cp.capability_needs.get(role, []))
+        if access == "write":
+            for r in cp.last_results.values():
+                if r.get("role") in ("manager", "architect"):
+                    declared |= set(r.get("required_capabilities") or [])
+        return capabilities.required_for(access, declared)
 
     @staticmethod
     def _dedupe_options(opts: list[DecisionOption]) -> list[DecisionOption]:

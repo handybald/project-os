@@ -17,6 +17,8 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from projectos.config import AgentAssignment
+from projectos.core import capabilities
+from projectos.exceptions import ProjectOSError
 from projectos.storage.sqlite import Store, iso, now
 
 DEFAULT_COOLDOWN = timedelta(minutes=60)
@@ -64,6 +66,10 @@ def parse_reset(message: str, ref: datetime | None = None) -> datetime | None:
     return None
 
 
+class NoCapableProvider(ProjectOSError):
+    """No authorized, usable provider has the capabilities a step requires."""
+
+
 class ProviderRouter:
     def __init__(self, store: Store) -> None:
         self.store = store
@@ -96,6 +102,9 @@ class ProviderRouter:
         return installed(provider) and self.limit(provider) is None
 
     # ------------------------------------------------------------ selection
+    def capable(self, provider: str, required: set[str] | None, access: str) -> bool:
+        return not required or not capabilities.missing(self.store, provider, access, required)
+
     def choose(
         self,
         role: str,
@@ -103,16 +112,45 @@ class ProviderRouter:
         *,
         affinity: str | None = None,
         exclude: set[str] | None = None,
+        required: set[str] | None = None,
+        access: str = "write",
+        override: str | None = None,
     ) -> str:
+        """Pick one provider. With `required` capabilities, only capable providers are
+        eligible (weighted selection among them); NoCapableProvider if there is none.
+        An explicit human `override` is used as is or refused — never silently replaced."""
         exclude = exclude or set()
-        if affinity and affinity not in exclude and self.usable(affinity):
+        if override:
+            if not installed(override):
+                raise NoCapableProvider(f"{role}: override {override} is not installed")
+            lacking = capabilities.missing(self.store, override, access, required or set())
+            if lacking:
+                raise NoCapableProvider(
+                    f"{role}: override {override} lacks {', '.join(sorted(lacking))} "
+                    f"(see `pos providers capabilities`)"
+                )
+            if override in exclude:
+                raise NoCapableProvider(f"{role}: override {override} already failed here")
+            return override
+
+        def ok(p: str) -> bool:
+            return p not in exclude and self.usable(p) and self.capable(p, required, access)
+
+        if affinity and ok(affinity):
             return affinity
-        pool = {p: w for p, w in assignment.pool().items() if p not in exclude and self.usable(p)}
+        pool = {p: w for p, w in assignment.pool().items() if ok(p)}
         if pool:
             return self._wrr(role, pool)
         for p in assignment.fallbacks():
-            if p not in exclude and self.usable(p):
+            if ok(p):
                 return p
+        if required and (set(required) - capabilities.BASE_READ - capabilities.BASE_WRITE):
+            names = sorted({*assignment.pool(), *assignment.fallbacks()})
+            raise NoCapableProvider(
+                f"{role}: no authorized provider ({', '.join(names)}) is available with "
+                f"{', '.join(sorted(required))} in {access} mode"
+                + (f" (already tried: {', '.join(sorted(exclude))})" if exclude else "")
+            )
         # Nothing usable: return the primary so the caller gets a clear limit/unsupported error.
         return (
             assignment.provider

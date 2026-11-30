@@ -88,6 +88,8 @@ class TaskMeta(BaseModel):
     integration: Literal["pending", "approved", "merged", "rejected"] | None = None
     # Human-requested revisions of the implementation: {n, run, of, feedback, by, at}.
     revisions: list[dict[str, Any]] = Field(default_factory=list)
+    # role → provider for runs of this task (human override of weighted routing)
+    providers: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("id")
     @classmethod
