@@ -160,6 +160,11 @@ def digest_output(text: str, limit: int = 3000) -> str:
     return out[: limit - 20] + "\n[...truncated]" if len(out) > limit else out
 
 
+def _head(text: str, limit: int) -> str:
+    """The beginning of a text (diffs read top-down), marked when cut."""
+    return text if len(text) <= limit else text[:limit].rsplit("\n", 1)[0] + "\n[… truncated]"
+
+
 def _now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat()
 
@@ -1533,7 +1538,7 @@ class Orchestrator:
                         diff += f"new file {p}:\n{body}\n"
             context = (
                 f"Paths:\n{listing}\n\nChange (secrets redacted):\n"
-                f"{digest_output(redact(diff), 2500)}\n\n{expiry}"
+                f"{_head(redact(diff), 2500)}\n\n{expiry}"
             )
             options = [
                 DecisionOption(
