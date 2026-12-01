@@ -146,3 +146,12 @@ Commit Walletify's management layer and cleanup, install Flutter, then start rea
   generated, lint error returned to Codex and fixed, all checks green), evaluation approved,
   integration commit ccd3d80 on the run branch, DEC-017 awaiting the owner. Integration secret
   scan now ignores removed lines (false positive on deleted client key config).
+
+## 2026-12-02 — Backlog generation
+
+- `pos backlog generate PROJECT` (read-only Manager, `backlog` prompt) → proposal JSON in the
+  state dir; Project OS keeps only confirmed items whose evidence file exists, dedupes against
+  existing tasks, orders dependencies, caps at 20. `pos backlog apply` creates backlog tasks,
+  `Reports/Backlog-DATE.md` (product decisions, ideas, notes) and syncs dashboards.
+- Shitpost Bot: BOT-001…BOT-012 created (backlog). Runs base on `main`, which lacks the
+  feature/issue-2-reliable-scheduler commit (tests + scheduler) the evidence comes from.
