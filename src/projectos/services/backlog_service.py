@@ -247,6 +247,11 @@ def apply(app: App, path: Path, *, actor: str) -> dict[str, Any]:
     ids: dict[str, str] = {}
     for t in proposal.tasks:
         evidence = "\n".join(f"- {redact(e)}" for e in t.evidence)
+        blockers = [d.question for d in proposal.product_decisions if t.key in d.blocks]
+        if blockers:
+            evidence += "\n\nOpen product decision(s) to settle before implementation:\n" + (
+                "\n".join(f"- {q}" for q in blockers)
+            )
         task = tm.create(
             title=t.title,
             objective=t.objective,

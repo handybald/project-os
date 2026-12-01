@@ -97,6 +97,7 @@ def test_generate_validates_and_apply_creates_backlog_tasks(ctx: Ctx) -> None:
         "app.py:1" in t1.sections["Context"]
         and "pytest passes" in t1.sections["Acceptance Criteria"]
     )
+    assert "Which platforms besides Instagram?" in t1.sections["Context"]
     report = (ctx.project.mgmt / out["report"]).read_text()
     assert "Which platforms besides Instagram?" in report
     assert f"Recommended first:** {t2.meta.id}" in report
