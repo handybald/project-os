@@ -1754,6 +1754,85 @@ def providers_override(
         console.print(f"{target.upper()}: {prov or 'weighted routing'} (applies to its runs)")
 
 
+backlog_app = typer.Typer(
+    help="Initial backlog from onboarding results (proposal → review → backlog tasks).",
+    no_args_is_help=True,
+)
+app.add_typer(backlog_app, name="backlog")
+
+
+def _show_proposal(p: Any, created: dict[str, str] | None = None) -> None:
+    t = Table(title=f"Backlog proposal: {len(p.tasks)} task(s)")
+    for col in ("Key", "Priority", "Risk", "Type", "Category", "Depends", "Title"):
+        t.add_column(col)
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    for x in sorted(p.tasks, key=lambda x: order[x.priority]):
+        key = (created or {}).get(x.key, x.key)
+        deps = ", ".join((created or {}).get(d, d) for d in x.depends_on)
+        t.add_row(key, x.priority, x.risk, x.type, x.category, deps or "—", x.title)
+    console.print(t)
+    if p.recommended_first:
+        first = (created or {}).get(p.recommended_first, p.recommended_first)
+        console.print(f"Recommended first: {first} — {p.recommendation_reason}")
+    for d in p.product_decisions:
+        console.print(f"Open product decision: {d.question}")
+    console.print(f"Ideas (not tasks): {len(p.ideas)} · validation notes: {len(p.notes)}")
+    for n in p.notes:
+        console.print(f"  · {n}")
+
+
+@backlog_app.command("generate")
+def backlog_generate(
+    project: str = typer.Argument(...),
+    guidance: str = typer.Option("", "--guidance", help="Extra focus for the Manager."),
+    apply_now: bool = typer.Option(False, "--apply", help="Create the tasks immediately."),
+) -> None:
+    """Ask the Manager (read-only) for an evidence-based backlog proposal; review, then apply."""
+    from projectos.services import backlog_service as bs
+
+    a = get_app()
+    proposal, path = asyncio.run(bs.generate(a, project, guidance))
+    _show_proposal(proposal)
+    console.print(f"proposal saved: {path}")
+    if apply_now:
+        out = bs.apply(a, path, actor=_actor())
+        console.print(f"created {len(out['created'])} backlog task(s); report {out['report']}")
+    else:
+        console.print(f"create the tasks: pos backlog apply {project}")
+
+
+@backlog_app.command("apply")
+def backlog_apply(
+    project: str = typer.Argument(...),
+    proposal: Path | None = typer.Option(None, "--proposal", help="Default: the latest."),
+) -> None:
+    """Create a saved proposal's tasks in the backlog and refresh dashboards."""
+    from projectos.services import backlog_service as bs
+
+    a = get_app()
+    path = proposal or bs.latest(a, project)
+    if path is None:
+        fail(f"no saved proposal for {project}; run `pos backlog generate {project}` first")
+        return
+    out = bs.apply(a, path, actor=_actor())
+    _show_proposal(out["proposal"], out["created"])
+    console.print(f"created {len(out['created'])} backlog task(s); report {out['report']}")
+
+
+@backlog_app.command("show")
+def backlog_show(project: str = typer.Argument(...)) -> None:
+    """Show the latest saved proposal for a project."""
+    from projectos.services import backlog_service as bs
+
+    path = bs.latest(get_app(), project)
+    if path is None:
+        fail(f"no saved proposal for {project}")
+        return
+    _, p, meta = bs.load(path)
+    _show_proposal(p, meta.get("created"))
+    console.print(f"{path} · applied: {meta.get('applied_at') or 'no'}")
+
+
 components_app = typer.Typer(
     help="Component-aware verification (e.g. functions/ next to an app).", no_args_is_help=True
 )

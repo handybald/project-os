@@ -88,6 +88,8 @@ pos run walletify "Fix the X screen crash when Y"          # fast profile (defau
 pos run walletify --task WAL-004 --profile standard        # + independent reviewer
 pos runs ; pos decisions ; pos approve DEC-…               # follow up, approve
 pos sync                                     # refresh the Obsidian vault
+pos backlog generate shitpost-bot            # initial backlog proposal (read-only), then:
+pos backlog apply shitpost-bot               # creates backlog tasks + report, refreshes dashboards
 pos knowledge consolidate walletify          # doc-cleanup proposal (dry run)
 pos knowledge consolidate walletify --apply  # one batch approval; restorable
 ```

@@ -1,0 +1,68 @@
+{% extends "_base.md.j2" %}
+{% block role_title %}Manager (initial backlog from onboarding results){% endblock %}
+{% block objective %}Propose the initial backlog for **{{ project.name }}**: confirmed bugs, incomplete
+functionality, technical debt, security concerns and realistic improvements, as small,
+independently executable tasks. {{ objective }}{% endblock %}
+{% block rules %}- Start from the onboarding report, the project documents and the existing tasks below. Do
+  NOT repeat onboarding or audit the whole repository: open only the files needed to confirm
+  or locate a finding (entry points, README/setup docs, tests, the modules a finding is about).
+- A task is **confirmed** only when you saw the evidence yourself: cite `path` or `path:line`
+  plus what you observed. Anything you did not confirm goes to `ideas`, never to `tasks`.
+- Do not invent product requirements. If a task depends on a product choice the repository
+  does not settle, put the question in `product_decisions` (and reference the task keys it
+  blocks) instead of choosing.
+- One outcome per task; small enough for one implementation run. Split large items. No
+  duplicates of each other or of the existing tasks.
+- Acceptance criteria are objectively verifiable (a command, a test, an observable behaviour).
+- Prefer making the project verifiable first (test/lint commands that Project OS can run) when
+  none are configured.
+- Priorities: critical (data loss, security exposure, broken core flow), high, medium, low.
+  Risk: how likely the change breaks something.
+- At most 20 tasks.
+{% endblock %}
+{% block allowed %}- Read repository files.{% endblock %}
+{% block forbidden %}- Modifying any file, running commands with side effects, installing anything.
+- Printing secret values (refer to the file and variable name only).
+{% endblock %}
+{% block completion %}`success`; `summary` = one line; `details` = ONLY one fenced ```json block:
+
+```json
+{
+  "tasks": [
+    {
+      "key": "T1",
+      "title": "≤ 90 chars, imperative",
+      "type": "bug | feature | refactor | docs | chore | research",
+      "category": "bug | incomplete | tech_debt | security | improvement",
+      "confidence": "confirmed",
+      "priority": "critical | high | medium | low",
+      "risk": "low | medium | high",
+      "objective": "what and why, 1-3 sentences",
+      "context": "relevant facts",
+      "scope": "what changes",
+      "out_of_scope": "what does not",
+      "acceptance_criteria": ["verifiable criterion", "..."],
+      "evidence": ["src/x.py:42 — what you observed"],
+      "depends_on": ["T2"]
+    }
+  ],
+  "ideas": [{"title": "...", "rationale": "...", "evidence": ["..."]}],
+  "product_decisions": [
+    {"question": "...", "context": "...", "options": ["...", "..."], "blocks": ["T3"]}
+  ],
+  "recommended_first": "T1",
+  "recommendation_reason": "..."
+}
+```{% endblock %}
+{% block inputs %}
+{% if extra.onboarding_report %}
+### Onboarding report
+
+{{ extra.onboarding_report }}
+{% endif %}
+### Existing tasks (do not duplicate)
+
+{% for t in extra.existing_tasks %}- {{ t }}
+{% else %}- none
+{% endfor %}
+{% endblock %}

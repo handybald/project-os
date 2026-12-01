@@ -2788,7 +2788,14 @@ class Orchestrator:
 
     # ================================================================== ask
     async def ask(
-        self, project_id: str, role: str, question: str, cancel: asyncio.Event | None = None
+        self,
+        project_id: str,
+        role: str,
+        question: str,
+        cancel: asyncio.Event | None = None,
+        *,
+        template: str = "ask",
+        extra: dict[str, Any] | None = None,
     ) -> AgentResult:
         """Read-only consultation. Never modifies files (provider read-only mode)."""
         proj, pe = self._ctx(project_id)
@@ -2796,7 +2803,7 @@ class Orchestrator:
         provider = ProviderRouter(self.store).choose(role, assignment)
         adapter = get_adapter(provider)
         built = ContextBuilder(self.app.workspace_root, proj).build(
-            role=role, template="ask", objective=question, access="read"
+            role=role, template=template, objective=question, access="read", extra=extra
         )
         key = f"ask-{uuid.uuid4().hex[:8]}"
         rdir = self.app.paths.runs_dir / "ask"
@@ -2824,7 +2831,7 @@ class Orchestrator:
                 options={
                     **assignment.options,
                     "project_root": str(proj.root),
-                    "scenario_key": "ask",
+                    "scenario_key": template,
                 },
             ),
             cancel,

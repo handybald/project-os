@@ -51,6 +51,17 @@ ROLE_DOCS: dict[str, list[tuple[str, str]]] = {
     # Evaluating a diff needs the task, plan, diff and verification, not planning documents.
     "manager_evaluate": [],
     "knowledge_classify": [("L2", "proj:Overview.md")],
+    # Initial backlog: what the project is for, plus whatever is known about how it works.
+    "backlog": [
+        ("L2", "proj:Overview.md"),
+        ("L2", "proj:Requirements.md"),
+        ("L2", "proj:Roadmap.md"),
+        ("L2", "proj:Knowledge/Product.md"),
+        ("L2", "proj:Knowledge/Architecture.md"),
+        ("L2", "proj:Knowledge/Integrations.md"),
+        ("L2", "proj:Knowledge/Testing.md"),
+        ("L2", "proj:Risks/README.md"),
+    ],
     "knowledge_curator": [
         ("L2", "proj:Knowledge/Architecture.md"),
         ("L2", "proj:Knowledge/Product.md"),
