@@ -2572,7 +2572,14 @@ class Orchestrator:
             info["changed_files"] = git.changed_files(wt, cp.base_commit)
             if info["changed_files"]:
                 diff_text = git.diff(wt, cp.base_commit, max_bytes=2_000_000)
-                hits = find_secrets(diff_text)
+                # Only content being added can leak through a commit; removing a line that
+                # mentions a key (e.g. deleting client-side key handling) is not a leak.
+                added = "\n".join(
+                    ln[1:]
+                    for ln in diff_text.splitlines()
+                    if ln.startswith("+") and not ln.startswith("+++")
+                )
+                hits = find_secrets(added)
                 if hits:
                     return "__blocked__", (
                         "possible secret in the change set; not committing. Inspect the worktree "

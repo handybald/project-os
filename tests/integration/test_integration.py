@@ -131,6 +131,28 @@ def test_secret_in_change_blocks_commit(ctx: Ctx) -> None:
     assert "possible secret" in err and "sk-abc" not in err
 
 
+def test_removing_key_handling_is_not_a_secret_leak(ctx: Ctx) -> None:
+    (ctx.repo / "api_config.dart").write_text(
+        "const apiKey = String.fromEnvironment('FINNHUB_API_KEY');\n"
+    )
+    git(ctx.repo, "add", "-A")
+    git(ctx.repo, "commit", "-qm", "client key config")
+    ctx.scenario(
+        {
+            "implementation": [
+                {
+                    "status": "success",
+                    "summary": "keys moved server-side",
+                    "write_files": {"api_config.dart": "// keys live in the backend\n"},
+                }
+            ]
+        }
+    )
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Remove client keys")
+    assert asyncio.run(orch.execute(rid)) == RunStatus.AWAITING_APPROVAL
+
+
 def test_cleanup_keeps_active_and_dirty_removes_finished(ctx: Ctx) -> None:
     rid_merged = finished_run(ctx)
     integ.merge(ctx.app, rid_merged, actor="t")
