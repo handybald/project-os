@@ -206,6 +206,69 @@ class GitSettings(Strict):
     worktree_files: dict[str, str] = Field(default_factory=dict)
 
 
+class LockSettings(Strict):
+    """Controlled lockfile creation/update for a component (paths relative to it)."""
+
+    manifest: str
+    lockfile: str
+    command: list[str]
+
+
+class ComponentSettings(Strict):
+    """One independently verified part of a repository (e.g. `functions/` next to a Flutter
+    app at the root). Commands are argv arrays run by Project OS in `<worktree>/<path>`;
+    they are validated by core/components.check_command (no deploy/publish/login, no
+    lifecycle scripts unless allowed, bash only as `bash -n`)."""
+
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,39}$")
+    path: str = "."
+    triggers: list[str] = Field(default_factory=list)  # default: <path>/**
+    prepare: list[list[str]] = Field(default_factory=list)
+    lint: list[list[str]] = Field(default_factory=list)
+    typecheck: list[list[str]] = Field(default_factory=list)
+    test: list[list[str]] = Field(default_factory=list)
+    lock: LockSettings | None = None
+    artifacts: list[str] = Field(default_factory=list)  # must exist after the checks
+    # "prepare": lock/prepare commands may use the network; every other phase runs with the
+    # package managers' offline settings. "none": offline throughout.
+    network: Literal["none", "prepare"] = "none"
+    timeout_seconds: int = Field(default=900, ge=1, le=7200)
+    allow_lifecycle_scripts: bool = False
+    allow_non_registry_dependencies: bool = False
+
+    @field_validator("path")
+    @classmethod
+    def _path(cls, v: str) -> str:
+        v = v.strip().strip("/") or "."
+        if v.startswith(("/", "~")) or ".." in v.split("/"):
+            raise ValueError(f"component path {v!r} must be relative and inside the repository")
+        return v
+
+    @model_validator(mode="after")
+    def _commands(self) -> ComponentSettings:
+        from projectos.core.components import check_command
+
+        for phase in ("prepare", "lint", "typecheck", "test"):
+            for argv in getattr(self, phase):
+                check_command(argv, self.allow_lifecycle_scripts)
+        if self.lock:
+            check_command(self.lock.command, self.allow_lifecycle_scripts)
+        return self
+
+    def watch(self) -> list[str]:
+        return self.triggers or (
+            [f"{self.path}/**", f"{self.path}/*"] if self.path != "." else ["*"]
+        )
+
+    def phases(self) -> list[tuple[str, list[list[str]]]]:
+        return [
+            ("prepare", self.prepare),
+            ("lint", self.lint),
+            ("typecheck", self.typecheck),
+            ("test", self.test),
+        ]
+
+
 class VerificationSettings(Strict):
     """Commands are argv arrays, never shell strings."""
 
@@ -236,6 +299,9 @@ class VerificationSettings(Strict):
                 raise ValueError("each command must be a non-empty list of non-empty strings")
         return v
 
+    # Additional independently verified parts of the repository (see ComponentSettings).
+    components: list[ComponentSettings] = Field(default_factory=list)
+
     def all_commands(self) -> list[list[str]]:
         return [*self.lint_commands, *self.typecheck_commands, *self.test_commands]
 
@@ -249,6 +315,8 @@ class ManagementSettings(Strict):
 class ProjectTelegram(Strict):
     enabled: bool = True
     allow_remote_execution: bool = False
+    # Remote merge for this project (also needs workspace allow_remote_approval).
+    allow_remote_merge: bool = False
 
 
 class ProjectConfig(Strict):
@@ -390,6 +458,17 @@ def remote_execution_allowed(ws: WorkspaceConfig, proj: ProjectConfig | None) ->
     if proj is None:
         return True
     return proj.telegram.enabled and proj.telegram.allow_remote_execution
+
+
+def remote_merge_allowed(ws: WorkspaceConfig, proj: ProjectConfig | None) -> bool:
+    """Remote merge needs remote approval, plus the workspace-wide merge switch or this
+    project's own switch."""
+    tg = ws.telegram
+    if not (tg.enabled and tg.allow_remote_approval):
+        return False
+    if tg.allow_remote_merge:
+        return proj is None or proj.telegram.enabled
+    return proj is not None and proj.telegram.enabled and proj.telegram.allow_remote_merge
 
 
 def resolve_workflow(

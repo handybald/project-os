@@ -129,3 +129,16 @@ Commit Walletify's management layer and cleanup, install Flutter, then start rea
   Undeclared protected change → permission gate (authorize / undo file / stop) that keeps the
   worktree and result; continuing does not re-invoke the Developer.
 - Legacy blocks reopen as a gate via `pos resume RUN --from <state>`.
+
+## 2026-12-01 — Component-aware verification
+
+- `verification.components` (config.ComponentSettings): path, triggers, lock {manifest,
+  lockfile, command}, prepare/lint/typecheck/test, artifacts, network none|prepare, timeout.
+  Run by the verification state in `<worktree>/<path>` for affected components only.
+- Safety (`core/components.py`): executable allowlist, no deploy/publish/login/exec,
+  `--ignore-scripts` on installs, credential-free env, package managers offline outside
+  lock/prepare, non-registry deps → incomplete. Generated lockfiles are kept and committed.
+- New manifest dir without checks → decision (npm template or Manager `verification_components`)
+  or incomplete block. `pos resume RUN --from verification` re-verifies before evaluation.
+- Project-level `telegram.allow_remote_merge` (`pos configure P --allow-remote-merge`).
+

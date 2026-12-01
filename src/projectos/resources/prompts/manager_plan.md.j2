@@ -18,6 +18,12 @@
   asks the human before implementation; only granted exact paths may change. Never plan changes
   to `.git`, `.projectos/` configuration, Project OS records or credential files (`.env`, keys,
   keystores): those cannot be authorized — list them as human follow-ups instead.
+- When the change introduces a separately built part of the repository (its own
+  package.json/pubspec.yaml/pyproject.toml/go.mod/Cargo.toml outside the root) that has no
+  configured checks, propose them in `verification_components` (argv arrays per phase; network
+  `prepare` only if dependency installation needs it; npm installs with `--ignore-scripts`).
+  Project OS validates and asks the human, then prepares dependencies, generates missing
+  lockfiles and runs the checks itself — never ask the Developer or the human to do that.
 - Never instruct the Developer to write task records (Tasks/…, verification.md, plan.md),
   decisions or reports: Project OS persists those from the Developer's structured result. Ask
   for evidence in the result's `verification` items instead.

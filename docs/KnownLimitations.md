@@ -33,3 +33,7 @@ Verified = exercised by the automated test suite. Everything else is stated expl
 - **Pre-existing failure detection** compares normalized diagnostic lines with the base commit;
   tools whose output is not line-oriented may be misjudged (then the failure counts as new).
 - **Docs-only skip** relies on `docs_patterns`; adjust it if a project generates code from docs.
+- **Component verification network scope**: Project OS has no OS-level network sandbox for
+  verification commands. Network is scoped through package-manager settings (offline for every
+  phase except lock/prepare of components declared `network: prepare`); a project's own
+  scripts could still open connections. Credentials are stripped from the environment.

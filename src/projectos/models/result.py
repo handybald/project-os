@@ -98,6 +98,9 @@ class AgentResult(BaseModel):
     required_capabilities: list[str] = Field(default_factory=list)
     # Planner's declaration of protected paths the implementation must change.
     required_path_permissions: list[PathPermission] = Field(default_factory=list)
+    # Planner's proposal of checks for a component the change introduces; Project OS
+    # validates them (core/components.py) and asks a human before running them.
+    verification_components: list[dict[str, Any]] = Field(default_factory=list)
     # Harness-only: capabilities a provider reported as unavailable.
     missing_capabilities: list[str] = Field(default_factory=list)
 
@@ -129,6 +132,7 @@ def result_json_schema() -> dict[str, Any]:
             "recommended_next_action",
             "required_capabilities",
             "required_path_permissions",
+            "verification_components",
         ],
         "properties": {
             "schema_version": {"type": "integer", "enum": [1]},
@@ -200,6 +204,23 @@ def result_json_schema() -> dict[str, Any]:
                 "items": {
                     "type": "string",
                     "enum": ["read", "edit", "create", "delete", "search", "shell", "git"],
+                },
+            },
+            "verification_components": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["name", "path", "network", "prepare", "lint", "typecheck", "test"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "path": {"type": "string"},
+                        "network": {"type": "string", "enum": ["none", "prepare"]},
+                        **{
+                            k: {"type": "array", "items": str_list}
+                            for k in ("prepare", "lint", "typecheck", "test")
+                        },
+                    },
                 },
             },
             "required_path_permissions": {

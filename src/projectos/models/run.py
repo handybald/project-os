@@ -70,3 +70,8 @@ class Checkpoint(BaseModel):
     # Open permission gate: {kind: preflight|detected, state, paths: [{path, reason}],
     # decision, result: {status, summary}} — the run waits for a human grant.
     permission_gate: dict[str, Any] | None = None
+    # Component checks a human authorized for this run only (ComponentSettings dicts), an
+    # open authorization request, and manifest digests at the last lockfile generation.
+    run_components: list[dict[str, Any]] = Field(default_factory=list)
+    component_gate: dict[str, Any] | None = None
+    lock_hashes: dict[str, str] = Field(default_factory=dict)

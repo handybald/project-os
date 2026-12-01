@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import typer
+from pydantic import ValidationError as PydanticValidationError
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
@@ -24,6 +25,7 @@ from projectos.adapters import ADAPTERS, get_adapter
 from projectos.config import (
     ROLES,
     AgentAssignment,
+    ComponentSettings,
     ProjectConfig,
     dump_yaml,
     parse_model,
@@ -569,6 +571,11 @@ def configure(
     allow_local_commits: bool | None = typer.Option(
         None, "--allow-local-commits/--no-local-commits"
     ),
+    allow_remote_merge: bool | None = typer.Option(
+        None,
+        "--allow-remote-merge/--no-remote-merge",
+        help="Telegram merge for this project (also needs workspace allow_remote_approval).",
+    ),
 ) -> None:
     """Update a project's .projectos/config.yaml (validated; commands are argv arrays)."""
     a = get_app()
@@ -602,6 +609,16 @@ def configure(
         cfg.execution.autonomy_level = autonomy
     if allow_local_commits is not None:
         cfg.execution.allow_local_commits = allow_local_commits
+    if allow_remote_merge is not None:
+        cfg.telegram.allow_remote_merge = allow_remote_merge
+        a.store.audit(
+            actor=_actor(),
+            channel="cli",
+            action="telegram.remote_merge",
+            target=project,
+            allowed=True,
+            detail={"enabled": allow_remote_merge},
+        )
     ProjectConfig.model_validate(cfg.model_dump())
     atomic_write(proj.root / ".projectos" / "config.yaml", dump_yaml(cfg))
     console.print(f"{project}: configuration updated")
@@ -1735,6 +1752,133 @@ def providers_override(
     else:
         prov = ov.set_for_task(a, target.upper(), overrides, actor=_actor(), channel="cli")
         console.print(f"{target.upper()}: {prov or 'weighted routing'} (applies to its runs)")
+
+
+components_app = typer.Typer(
+    help="Component-aware verification (e.g. functions/ next to an app).", no_args_is_help=True
+)
+app.add_typer(components_app, name="components")
+
+
+def _argvs(items: list[str]) -> list[list[str]]:
+    out = []
+    for i in items:
+        try:
+            argv = json.loads(i)
+        except json.JSONDecodeError:
+            fail(f"{i!r} is not a JSON argv array")
+        if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
+            fail(f"{i!r} must be a non-empty JSON array of strings")
+        out.append(argv)
+    return out
+
+
+@components_app.command("add")
+def components_add(
+    project: str = typer.Argument(...),
+    name: str = typer.Argument(..., help="Component name, e.g. functions."),
+    path: str = typer.Option(None, "--path", help="Directory (default: the name)."),
+    detect: bool = typer.Option(
+        False, "--detect", help="Derive commands from the directory's package.json."
+    ),
+    prepare: list[str] = typer.Option([], "--prepare", help="JSON argv (repeatable)."),
+    lint: list[str] = typer.Option([], "--lint"),
+    typecheck: list[str] = typer.Option([], "--typecheck"),
+    test: list[str] = typer.Option([], "--test"),
+    lock_manifest: str | None = typer.Option(None, "--lock-manifest"),
+    lock_file: str | None = typer.Option(None, "--lock-file"),
+    lock_cmd: str | None = typer.Option(None, "--lock-cmd", help="JSON argv."),
+    artifact: list[str] = typer.Option([], "--artifact"),
+    trigger: list[str] = typer.Option([], "--trigger", help="Glob of files that trigger it."),
+    network: str = typer.Option("none", "--network", help="none | prepare"),
+    timeout: int = typer.Option(900, "--timeout"),
+) -> None:
+    """Add (or replace) a component's preparation and verification commands."""
+    from projectos.core import components as comps
+
+    a = get_app()
+    proj = a.project(project)
+    directory = (path or name).strip("/")
+    data: dict[str, Any] = {}
+    if detect:
+        found = comps.npm_template(proj.root, directory)
+        if found is None:
+            fail(f"cannot derive checks from {directory}/package.json (scripts lint/build/test)")
+        data = dict(found or {})
+    data.update({"name": name, "path": directory, "timeout_seconds": timeout})
+    for key, items in (
+        ("prepare", prepare),
+        ("lint", lint),
+        ("typecheck", typecheck),
+        ("test", test),
+    ):
+        if items:
+            data[key] = _argvs(items)
+    if lock_cmd:
+        data["lock"] = {
+            "manifest": lock_manifest or "package.json",
+            "lockfile": lock_file or "package-lock.json",
+            "command": _argvs([lock_cmd])[0],
+        }
+    if artifact:
+        data["artifacts"] = artifact
+    if trigger:
+        data["triggers"] = trigger
+    if not detect or network != "none":
+        data["network"] = network
+    try:
+        comp = ComponentSettings.model_validate(data)
+    except PydanticValidationError as exc:
+        fail(str(exc))
+        return
+    cfg = proj.config.model_copy(deep=True)
+    cfg.verification.components = [c for c in cfg.verification.components if c.name != name]
+    cfg.verification.components.append(comp)
+    ProjectConfig.model_validate(cfg.model_dump())
+    atomic_write(proj.root / ".projectos" / "config.yaml", dump_yaml(cfg))
+    a.store.audit(
+        actor=_actor(),
+        channel="cli",
+        action="verification.component_add",
+        target=project,
+        allowed=True,
+        detail=comp.model_dump(mode="json"),
+    )
+    console.print(comps.describe(comp.model_dump(mode="json")))
+
+
+@components_app.command("list")
+def components_list(project: str = typer.Argument(...)) -> None:
+    """Configured components of a project."""
+    from projectos.core import components as comps
+
+    cfg = get_app().project(project).config
+    if not cfg.verification.components:
+        console.print(f"{project}: no components (base verification commands only)")
+    for c in cfg.verification.components:
+        console.print(comps.describe(c.model_dump(mode="json")) + "\n")
+
+
+@components_app.command("remove")
+def components_remove(project: str = typer.Argument(...), name: str = typer.Argument(...)) -> None:
+    """Remove a component's checks."""
+    a = get_app()
+    proj = a.project(project)
+    cfg = proj.config.model_copy(deep=True)
+    before = len(cfg.verification.components)
+    cfg.verification.components = [c for c in cfg.verification.components if c.name != name]
+    if len(cfg.verification.components) == before:
+        fail(f"{project} has no component {name!r}")
+    atomic_write(proj.root / ".projectos" / "config.yaml", dump_yaml(cfg))
+    a.store.audit(
+        actor=_actor(),
+        channel="cli",
+        action="verification.component_remove",
+        target=project,
+        allowed=True,
+        detail={"name": name},
+    )
+    console.print(f"{project}: component {name} removed")
 
 
 paths_app = typer.Typer(

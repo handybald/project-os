@@ -132,7 +132,8 @@ Telegram: `/tasks walletify` (▶ buttons run a task), `/runs`, `/logs RUN`, `/c
 `/changes RUN`, `/merge RUN`, `/revise RUN <feedback>` (or the ✏️ Revise button, then send the
 feedback as your next message), `/reject RUN`, `/decisions`. Running, approving and merging remotely
 each require their switch: `telegram.allow_remote_execution` (workspace and project),
-`allow_remote_approval`, `allow_remote_merge`.
+`allow_remote_approval`, `allow_remote_merge` (workspace, or per project:
+`pos configure walletify --allow-remote-merge`).
 
 **Protected paths.** Agents may change code and `<mgmt>/Knowledge/`. CI workflows
 (`.github/workflows/*`) are *protected*: the Manager declares them in the plan
@@ -145,6 +146,22 @@ file / stop); the worktree and result are kept and the run continues without rep
 implementation. `.git`, `.projectos/` configuration, Project OS records and credential files
 (`.env`, keys, keystores) are *prohibited* and cannot be authorized. A run blocked by the
 earlier behaviour recovers with `pos resume RUN --from implementation`.
+
+**Components.** A repository with separately built parts (e.g. a Flutter app at the root and
+Firebase Functions in `functions/`) declares them under `verification.components`
+(`pos components add walletify functions --network prepare --lock-cmd '[…]' --prepare '[…]'
+--lint '[…]' --typecheck '[…]' --test '[…]'`, or `--detect` from `package.json`). Project OS
+itself — never an agent — runs, in `<worktree>/<path>`: lockfile generation when it is missing
+or the manifest changed (the lockfile becomes part of the change), preparation (`npm ci
+--ignore-scripts`), lint/typecheck/test, and required-artifact checks, only for components the
+change touches. Network only for lock/prepare of components declared `network: prepare`
+(package managers are offline otherwise); credentials are stripped; deploy/publish/login,
+`npx`/`npm exec`, `bash` other than `-n`, and installs without `--ignore-scripts` are refused;
+non-registry dependencies need human review. A change that adds a component with no checks
+asks you to authorize derived (npm) or Manager-proposed checks (project or run only); if none
+can be derived, verification is reported **incomplete**, never passed. After configuring
+checks for a run stopped at evaluation: `pos resume RUN --from verification` (no agent call
+until evaluation).
 
 ## Using real agents
 

@@ -22,6 +22,7 @@ import subprocess
 import time
 import uuid
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
@@ -33,11 +34,15 @@ from pydantic import ValidationError as PydValidationError
 from projectos.adapters import get_adapter
 from projectos.adapters.base import AgentRequest
 from projectos.config import (
+    ComponentSettings,
+    ProjectConfig,
+    dump_yaml,
     effective_agent,
     effective_approval,
     effective_execution,
+    parse_model,
 )
-from projectos.core import capabilities, context_snapshot
+from projectos.core import capabilities, components, context_snapshot
 from projectos.core import path_permissions as pperm
 from projectos.core.context_builder import ContextBuilder
 from projectos.core.decision_manager import DecisionManager
@@ -440,6 +445,12 @@ class Orchestrator:
         allowed = {s for s in allowed if wf.states[s].type != "terminal"}
         if cp.permission_gate:  # stopped at a permission gate: continue at its state
             allowed.add(cp.permission_gate["state"])
+        # Deterministic predecessors (e.g. re-run verification before evaluation): no agent.
+        allowed |= {
+            n
+            for n, d in wf.states.items()
+            if d.type == "deterministic" and stopped in d.transitions.values()
+        }
         if state not in allowed:
             raise ValidationError(
                 f"{run_id} stopped at {stopped!r}; resume from one of: {', '.join(sorted(allowed))}"
@@ -807,6 +818,15 @@ class Orchestrator:
             elif sdef.review and outcome == "review_approved":
                 self._emit("review.approved", run, note)
             target = sdef.transitions.get(outcome)
+            if (
+                target is None
+                and outcome == "decision_required"
+                and cp.pending_decision_id
+                and "decision_gate" in wf.states
+            ):
+                # A deterministic state asking a human (e.g. authorizing component checks)
+                # uses the workflow's decision gate and returns here afterwards.
+                target = "decision_gate"
             if target is None and outcome == "blocked":
                 # A legitimate block is never relabelled as a failure or retried: stop with
                 # the agent's own reason and recovery.
@@ -1970,7 +1990,16 @@ class Orchestrator:
             for f in changed
             if f.endswith((".sh", ".bash")) and (cwd / f).is_file() and not (cwd / f).is_symlink()
         ]
-        if not commands:
+        comps = self._components(v, cp)
+        if cp.worktree:
+            gated = self._component_preflight(run, proj, cp, name, cwd, changed, comps, batch)
+            if gated is not None:
+                return gated
+            comps = self._components(v, cp)  # including ones authorized just now
+        affected = [
+            c for c in comps if any(fnmatch.fnmatch(f, pat) for f in changed for pat in c.watch())
+        ]
+        if not commands and not affected:
             return skip("no verification commands configured")
         if (
             v.skip_for_docs_only
@@ -1980,52 +2009,81 @@ class Orchestrator:
             return skip("documentation-only change (" + ", ".join(changed[:5]) + ")")
         before = self._snapshot(cwd, cp)
         rdir = self.run_dir(run["id"])
-        failed = []
-        try:
-            for i, argv in enumerate(commands):
-                key = f"{batch}-{i}"
-                res = await run_process(
-                    argv,
-                    cwd=cwd,
-                    timeout=v.command_timeout_seconds,
-                    env=scrubbed_env(),
-                    stdout_path=rdir / f"{key}.stdout.log",
-                    stderr_path=rdir / f"{key}.stderr.log",
-                    cancel_event=cancel,
+        failed: list[dict[str, Any]] = []
+        keep: set[str] = set()
+        counter = iter(range(10_000))
+
+        async def execute(
+            argv: list[str],
+            *,
+            wd: Path,
+            env: dict[str, str],
+            timeout: int,
+            extra: dict[str, Any] | None = None,
+        ) -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
+            key = f"{batch}-{next(counter)}"
+            res = await run_process(
+                argv,
+                cwd=wd,
+                timeout=timeout,
+                env=env,
+                stdout_path=rdir / f"{key}.stdout.log",
+                stderr_path=rdir / f"{key}.stderr.log",
+                cancel_event=cancel,
+            )
+            if res.cancelled:
+                return None, ("__cancelled__", "cancelled")
+            if not res.started:
+                # Environment problem, not a code defect: no correction loops.
+                return None, (
+                    "__blocked__",
+                    f"verification command {argv[0]!r} could not start ({res.error}); "
+                    f"install it (or add its directory to extra_path in machine.yaml) or "
+                    f"fix verification commands in .projectos/config.yaml",
                 )
-                if res.cancelled:
-                    return "__cancelled__", "cancelled"
-                if not res.started:
-                    # Environment problem, not a code defect: no correction loops.
-                    return "__blocked__", (
-                        f"verification command {argv[0]!r} could not start ({res.error}); "
-                        f"install it (or add its directory to extra_path in machine.yaml) or "
-                        f"fix verification commands in .projectos/config.yaml"
-                    )
-                entry = {
-                    "state": name,
-                    "command": " ".join(argv),
-                    "argv": argv,
-                    "exit_code": res.exit_code,
-                    "timed_out": res.timed_out,
-                    "duration": round(res.duration, 2),
-                    "output_tail": redact(digest_output(res.stdout + "\n" + res.stderr)),
-                    "at": _now(),
-                    "error": res.error,
-                    "batch": batch,
-                    "log": str(rdir / f"{key}.stdout.log"),
-                }
-                if entry["exit_code"] != 0 and not res.timed_out and cp.base_commit:
-                    pre = await self._preexisting(
-                        proj, cp, argv, res.stdout + res.stderr, v, cancel
-                    )
-                    if pre is not None:
-                        entry["preexisting"] = pre
-                cp.verification.append(entry)
-                if (entry["exit_code"] != 0 or res.timed_out) and "preexisting" not in entry:
-                    failed.append(entry)
+            entry = {
+                "state": name,
+                "command": " ".join(argv),
+                "argv": argv,
+                "exit_code": res.exit_code,
+                "timed_out": res.timed_out,
+                "duration": round(res.duration, 2),
+                "output_tail": redact(digest_output(res.stdout + "\n" + res.stderr)),
+                "at": _now(),
+                "error": res.error,
+                "batch": batch,
+                "log": str(rdir / f"{key}.stdout.log"),
+                **(extra or {}),
+            }
+            if (
+                entry["exit_code"] != 0
+                and not res.timed_out
+                and cp.base_commit
+                and "component" not in entry
+            ):
+                pre = await self._preexisting(proj, cp, argv, res.stdout + res.stderr, v, cancel)
+                if pre is not None:
+                    entry["preexisting"] = pre
+            cp.verification.append(entry)
+            if (entry["exit_code"] != 0 or res.timed_out) and "preexisting" not in entry:
+                failed.append(entry)
+            return entry, None
+
+        try:
+            for argv in commands:
+                _, control = await execute(
+                    argv, wd=cwd, env=scrubbed_env(), timeout=v.command_timeout_seconds
+                )
+                if control:
+                    return control
+            for comp in affected:
+                control = await self._verify_component(
+                    comp, cp, cwd, changed, name, batch, execute, failed, keep, rdir
+                )
+                if control:
+                    return control
         finally:
-            restored = self._restore_side_effects(cwd, cp, before)
+            restored = self._restore_side_effects(cwd, cp, before, keep)
             if restored:
                 cp.verification.append(
                     {
@@ -2039,7 +2097,9 @@ class Orchestrator:
                 )
         if failed:
             fp = hashlib.sha256(
-                json.dumps([(f["command"], str(f["output_tail"])[-500:]) for f in failed]).encode()
+                json.dumps(
+                    [(f["command"], str(f.get("output_tail", ""))[-500:]) for f in failed]
+                ).encode()
             ).hexdigest()[:16]
             cp.failure_fingerprints[fp] = cp.failure_fingerprints.get(fp, 0) + 1
             self._emit("test.failed", run, f"{len(failed)} verification command(s) failed")
@@ -2051,8 +2111,275 @@ class Orchestrator:
                 )
             return "failure", "failed: " + ", ".join(str(f["command"]) for f in failed)
         cp.unverified = False
-        self._emit("test.passed", run, f"{len(commands)} verification command(s) passed")
-        return "success", "verification passed"
+        n = len(commands) + len(affected)
+        self._emit("test.passed", run, f"{n} verification command group(s) passed")
+        return "success", "verification passed" + (
+            f" (components: {', '.join(c.name for c in affected)})" if affected else ""
+        )
+
+    @staticmethod
+    def _components(v: Any, cp: Checkpoint) -> list[ComponentSettings]:
+        """Configured components, plus those a human authorized during this run (for this run
+        only, or saved to the configuration that this process loaded before the decision)."""
+        out = list(v.components)
+        extra = [*cp.run_components, *cp.last_results.get("__components__", {}).get("saved", [])]
+        for c in extra:
+            if not any(x.name == c["name"] for x in out):
+                out.append(ComponentSettings.model_validate(c))
+        return out
+
+    async def _verify_component(
+        self,
+        comp: ComponentSettings,
+        cp: Checkpoint,
+        wt: Path,
+        changed: list[str],
+        state: str,
+        batch: str,
+        execute: Callable[..., Awaitable[tuple[dict[str, Any] | None, tuple[str, str] | None]]],
+        failed: list[dict[str, Any]],
+        keep: set[str],
+        rdir: Path,
+    ) -> tuple[str, str] | None:
+        """Lockfile → prepare → lint → typecheck → test → artifacts, in the component's own
+        directory. A failing step stops the component (later steps would not be evidence)."""
+        wd = wt if comp.path == "." else safe_join(wt, comp.path)
+
+        def rel(f: str) -> str:
+            return f if comp.path == "." else f"{comp.path}/{f}"
+
+        def note(command: str, ok: bool, **more: Any) -> None:
+            entry = {
+                "state": state,
+                "command": command,
+                "exit_code": 0 if ok else 1,
+                "at": _now(),
+                "batch": batch,
+                "component": comp.name,
+                **more,
+            }
+            cp.verification.append(entry)
+            if not ok:
+                failed.append(entry)
+
+        if not wd.is_dir():
+            note(f"({comp.name}: directory {comp.path}/ is missing)", False, phase="setup")
+            return None
+        review = components.review_manifest(wd)
+        if review:
+            cp.verification.append(
+                {
+                    "state": state,
+                    "command": f"({comp.name}: dependency manifest review)",
+                    "exit_code": None,
+                    "at": _now(),
+                    "batch": batch,
+                    "component": comp.name,
+                    "phase": "review",
+                    "review": review,
+                }
+            )
+            if review.get("non_registry") and not comp.allow_non_registry_dependencies:
+                cp.unverified = True
+                return "__blocked__", (
+                    f"verification incomplete: {comp.name} depends on non-registry packages "
+                    f"({', '.join(review['non_registry'])}); a human must review them and set "
+                    f"allow_non_registry_dependencies for the component before installing"
+                )
+        runnable = [*comp.prepare, *comp.lint, *comp.typecheck, *comp.test]
+        if not runnable:
+            cp.unverified = True
+            return "__blocked__", (
+                f"verification incomplete: component {comp.name} has no commands configured"
+            )
+        base_extra = {"component": comp.name, "cwd": comp.path}
+        if comp.lock:
+            manifest, lockfile = wd / comp.lock.manifest, wd / comp.lock.lockfile
+            keep.add(rel(comp.lock.lockfile))
+            if manifest.is_file():
+                digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+                stale = (
+                    rel(comp.lock.manifest) in changed and cp.lock_hashes.get(comp.name) != digest
+                )
+                if not lockfile.exists() or stale:
+                    entry, control = await execute(
+                        comp.lock.command,
+                        wd=wd,
+                        env=components.environment(rdir, network=comp.network == "prepare"),
+                        timeout=comp.timeout_seconds,
+                        extra={
+                            **base_extra,
+                            "phase": "lock",
+                            "network": comp.network == "prepare",
+                            "reason": "lockfile missing"
+                            if not lockfile.exists()
+                            else "manifest changed",
+                        },
+                    )
+                    if control:
+                        return control
+                    if entry is None or entry["exit_code"] != 0 or not lockfile.exists():
+                        return None
+                    cp.lock_hashes[comp.name] = digest
+        for phase, cmds in comp.phases():
+            net = phase == "prepare" and comp.network == "prepare"
+            for argv in cmds:
+                components.check_command(argv, comp.allow_lifecycle_scripts)
+                entry, control = await execute(
+                    argv,
+                    wd=wd,
+                    env=components.environment(rdir, network=net),
+                    timeout=comp.timeout_seconds,
+                    extra={**base_extra, "phase": phase, "network": net},
+                )
+                if control:
+                    return control
+                if entry is None or entry["exit_code"] != 0 or entry.get("timed_out"):
+                    return None
+        for art in comp.artifacts:
+            target = safe_join(wd, art)
+            note(f"({comp.name}: required artifact {rel(art)})", target.exists(), phase="artifact")
+        return None
+
+    def _component_preflight(
+        self,
+        run: dict[str, Any],
+        proj: ProjectHandle,
+        cp: Checkpoint,
+        state: str,
+        wt: Path,
+        changed: list[str],
+        comps: list[ComponentSettings],
+        batch: str,
+    ) -> tuple[str, str] | None:
+        """Components the change introduces without configured checks: continue past a
+        resolved authorization, ask a human to authorize validated checks, or report the
+        verification as incomplete. None = verify."""
+        gate = cp.component_gate
+        if gate:
+            choice = next((d for d in cp.decisions if d.get("id") == gate.get("decision")), None)
+            if choice is None or choice.get("option") not in ("A", "B"):
+                return self._ask_components(run, proj, cp, gate["components"])
+            if choice["option"] == "A":
+                self._save_components(proj, gate["components"])
+                saved = cp.last_results.setdefault("__components__", {}).setdefault("saved", [])
+                saved.extend(gate["components"])
+            else:
+                cp.run_components.extend(gate["components"])
+            self.store.audit(
+                actor=choice.get("by") or "human",
+                channel="decision",
+                action="verification.components_authorized",
+                target=run["id"],
+                allowed=True,
+                detail={
+                    "scope": "project" if choice["option"] == "A" else f"run:{run['id']}",
+                    "components": [c["name"] for c in gate["components"]],
+                    "decision": gate.get("decision"),
+                },
+            )
+            cp.component_gate = None
+            return None
+        known = [c.path for c in comps]
+        missing = components.uncovered(wt, changed, known)
+        if not missing:
+            return None
+        proposed: list[dict[str, Any]] = []
+        problems: list[str] = []
+        declared = {
+            str(c.get("path", "")).strip("/"): c
+            for r in cp.last_results.values()
+            if r.get("role") in ("manager", "architect")
+            for c in (r.get("verification_components") or [])
+        }
+        for d in missing:
+            cand = declared.get(d) or components.npm_template(wt, d)
+            if cand is None:
+                problems.append(f"{d}/: no checks configured and none can be derived")
+                continue
+            try:
+                comp = ComponentSettings.model_validate({**cand, "path": d})
+            except (PydValidationError, ValueError) as exc:
+                problems.append(f"{d}/: proposed checks rejected ({str(exc).splitlines()[-1]})")
+                continue
+            proposed.append(comp.model_dump(mode="json", exclude_defaults=False))
+        if problems:
+            cp.unverified = True
+            for p in problems:
+                cp.verification.append(
+                    {
+                        "state": state,
+                        "command": f"(incomplete: {p})",
+                        "exit_code": None,
+                        "at": _now(),
+                        "batch": batch,
+                        "incomplete": p,
+                    }
+                )
+            return "__blocked__", (
+                "verification incomplete: " + "; ".join(problems) + ". Configure checks with "
+                f"`pos components add {proj.id} <name> --path <dir> --test '[...]'`, then "
+                f"`pos resume {run['id']} --from {state}`"
+            )
+        return self._ask_components(run, proj, cp, proposed)
+
+    def _ask_components(
+        self, run: dict[str, Any], proj: ProjectHandle, cp: Checkpoint, comps: list[dict[str, Any]]
+    ) -> tuple[str, str]:
+        names = ", ".join(f"{c['path']}/" for c in comps)
+        reviews = []
+        for c in comps:
+            r = components.review_manifest(Path(str(cp.worktree)) / c["path"])
+            if r:
+                reviews.append(
+                    f"{c['path']}/package.json: {r.get('dependencies', 0)} dependencies; "
+                    f"lifecycle scripts: {', '.join(r.get('lifecycle_scripts') or []) or 'none'}"
+                    f"; non-registry: {', '.join(r.get('non_registry') or []) or 'none'}"
+                )
+        question = (
+            f"{run['id']}: the change adds {names} without verification checks. Let Project OS "
+            "prepare dependencies and run these checks?"
+        )
+        context = (
+            "\n\n".join(components.describe(c) for c in comps)
+            + ("\n\nManifest review:\n" + "\n".join(reviews) if reviews else "")
+            + "\n\nProject OS runs these itself in the run's worktree (no agent). Network only "
+            "for lockfile/prepare steps; credentials removed; dependency install scripts "
+            "disabled (--ignore-scripts); never deploys or publishes. A generated lockfile "
+            "becomes part of the change."
+        )
+        d = self.decisions.create(
+            project=proj.id,
+            run_id=run["id"],
+            task_id=run.get("task_id"),
+            question=question,
+            context=context,
+            options=[
+                DecisionOption(
+                    id="A",
+                    label="Authorize and add to the project's verification config",
+                    consequences="Future runs touching these paths are verified the same way.",
+                ),
+                DecisionOption(id="B", label="Authorize for this run only"),
+                DecisionOption(id="stop", label="Stop the run (work kept)", outcome="reject"),
+            ],
+            risk="medium",
+            scope=f"run:{run['id']}:components",
+            ttl_hours=self.app.workspace.telegram.decision_ttl_hours,
+        )
+        cp.component_gate = {"components": comps, "decision": d.id}
+        cp.pending_decision_id = d.id
+        return "decision_required", question
+
+    def _save_components(self, proj: ProjectHandle, comps: list[dict[str, Any]]) -> None:
+        """Add human-authorized components to the project's (trusted) configuration."""
+        cfg_path = proj.root / ".projectos" / "config.yaml"
+        cfg = parse_model(ProjectConfig, cfg_path)
+        existing = {c.name for c in cfg.verification.components}
+        for c in comps:
+            if c["name"] not in existing:
+                cfg.verification.components.append(ComponentSettings.model_validate(c))
+        atomic_write(cfg_path, dump_yaml(cfg))
 
     async def _preexisting(
         self,
@@ -2122,7 +2449,10 @@ class Orchestrator:
 
     @staticmethod
     def _restore_side_effects(
-        cwd: Path, cp: Checkpoint, before: dict[str, bytes | None]
+        cwd: Path,
+        cp: Checkpoint,
+        before: dict[str, bytes | None],
+        keep_extra: set[str] | None = None,
     ) -> list[str]:
         """Undo changes verification tools made (lockfiles, generated files): only the
         agent's changes may form the diff."""
@@ -2132,6 +2462,7 @@ class Orchestrator:
         changed_now = git.changed_files(cwd, cp.base_commit)
         # A lockfile updated by a tool is intended when the agent changed its manifest.
         keep = {lock for manifest, lock in LOCKFILES.items() if manifest in before}
+        keep |= keep_extra or set()  # lockfiles Project OS generated for components
         for rel in changed_now:
             if rel in keep or any(rel.endswith("/" + k) for k in keep):
                 continue

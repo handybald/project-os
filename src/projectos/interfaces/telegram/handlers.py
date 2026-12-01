@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from projectos.config import remote_execution_allowed, resolve_workflow
+from projectos.config import remote_execution_allowed, remote_merge_allowed, resolve_workflow
 from projectos.core.decision_manager import DecisionManager
 from projectos.core.orchestrator import Orchestrator
 from projectos.core.task_manager import TaskManager
@@ -40,7 +40,7 @@ HELP = """Project OS remote control
 /decisions — pending decisions · /decide <DEC-id> — show with buttons
 /approve <DEC-id> — approve (integration: merge later)
 /changes [run-id] — completed changes awaiting integration, diff summary
-/merge <run-id> — merge an approved run branch (needs allow_remote_merge)
+/merge <run-id> — merge an approved run branch (needs allow_remote_merge, workspace or project)
 /reject <run-id> — reject a run's changes
 /revise <run-id> <feedback> — request corrections to an implementation (needs remote execution)
 /provider <run-id|task-id> <role>=<provider> — provider for that run/task only ('auto' clears)
@@ -201,6 +201,13 @@ class TelegramCore:
             return remote_execution_allowed(self.app.workspace, self.app.project(project).config)
         except ProjectOSError:
             return False
+
+    def _merge_allowed(self, project: str | None) -> bool:
+        try:
+            cfg = self.app.project(project).config if project else None
+        except ProjectOSError:
+            return False
+        return remote_merge_allowed(self.app.workspace, cfg)
 
     def _require_exec(self, project: str) -> None:
         proj = self.app.project(project)
@@ -592,7 +599,7 @@ class TelegramCore:
         buttons: list[list[tuple[str, str]]] = []
         if not ch.merged and (ch.pending_decision or ch.integration == "approved"):
             row = []
-            if self.settings.allow_remote_merge and self.settings.allow_remote_approval:
+            if self._merge_allowed(ch.project):
                 row.append(("✅ Merge", f"mrg:{ch.run_id}"))
             if ch.pending_decision and self.settings.allow_remote_approval:
                 row.append(("❌ Reject", f"rej:{ch.run_id}"))
@@ -614,7 +621,10 @@ class TelegramCore:
 
         if not args:
             return [Reply("Usage: /merge <run-id>")]
-        if not (self.settings.allow_remote_merge and self.settings.allow_remote_approval):
+        project = None
+        with contextlib.suppress(ProjectOSError):
+            project = self.app.store.get_run(args[0].upper())["project"]
+        if not self._merge_allowed(project):
             self.app.store.audit(
                 actor=f"tg:{ident.user_id}",
                 channel="telegram",
@@ -625,8 +635,9 @@ class TelegramCore:
             )
             return [
                 Reply(
-                    "Remote merge is disabled (telegram.allow_remote_merge and "
-                    f"allow_remote_approval). Locally: pos merge {args[0]}"
+                    "Remote merge is disabled (allow_remote_approval plus workspace or "
+                    "project telegram.allow_remote_merge). Locally: "
+                    f"pos merge {args[0]}"
                 )
             ]
         msg = await asyncio.to_thread(

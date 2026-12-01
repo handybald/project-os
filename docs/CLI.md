@@ -13,7 +13,7 @@ Exit codes: 0 ok · 1 generic · 2 config · 3 not found · 4 validation · 5 po
 | `pos register PATH [--init]` / `pos unregister ID` / `pos projects` | registry |
 | `pos status [PROJECT]` / `pos report [PROJECT] [--write]` | evidence-based status/report |
 | `pos onboard PROJECT [--agent]` | read-only discovery → `Reports/Onboarding-Report.md` |
-| `pos configure PROJECT --test-cmd '["pytest","-q"]' --provider role=prov --autonomy N` | edit project config |
+| `pos configure PROJECT --test-cmd '["pytest","-q"]' --provider role=prov --autonomy N [--allow-remote-merge]` | edit project config (`--allow-remote-merge`: Telegram merge for this project) |
 | `pos tasks [PROJECT] [--status S] [--all]` | list tasks |
 | `pos task show\|create\|validate\|status` | task operations |
 | `pos plan PROJECT "objective"` | planning workflow (read-only) |
@@ -30,6 +30,7 @@ Exit codes: 0 ok · 1 generic · 2 config · 3 not found · 4 validation · 5 po
 | `pos daemon start [--foreground] [--no-telegram]\|status\|stop\|logs\|install-service [--dry-run]\|uninstall-service` | daemon |
 | `pos telegram configure [--user-id N] [--store-token] [--allow-remote-execution] [--allow-remote-approval]\|enable\|disable\|status\|doctor` | Telegram |
 | `pos providers list` / `pos providers smoke NAME --yes` | adapters; explicit live smoke test |
+| `pos components add PROJECT NAME [--path DIR] [--detect] [--network none\|prepare] [--lock-cmd J --lock-file F --lock-manifest M] [--prepare J] [--lint J] [--typecheck J] [--test J] [--artifact P] [--trigger G] [--timeout S]` / `pos components list\|remove` | component-aware verification run by Project OS in the component's directory |
 | `pos paths grant RUN\|TASK PATH… --reason R [--hours N]` / `pos paths revoke\|list RUN\|TASK` | scoped, expiring authorization for exact protected paths (CI workflows); prohibited paths are refused |
 | `pos migrate [PROJECT] [--dry-run]` | safe template migrations |
 | `pos hooks install\|uninstall [PROJECT]` / `pos hooks run --repo PATH` | validation hook |
