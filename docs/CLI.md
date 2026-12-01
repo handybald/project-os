@@ -19,6 +19,7 @@ Exit codes: 0 ok · 1 generic · 2 config · 3 not found · 4 validation · 5 po
 | `pos plan PROJECT "objective"` | planning workflow (read-only) |
 | `pos run PROJECT "objective" [--workflow W] [--detach] [--independent]` / `pos run PROJECT --task ID` | start a run (asks to revise instead when the request refers to another run's implementation) |
 | `pos run status RUN` / `pos runs` / `pos logs RUN [--full]` | inspect runs |
+| `pos run PROJECT --task ID --base REF` / `pos resume RUN --from STATE --base REF` | build a run on another branch/commit; an existing run is re-cut only while it has no commits or changes. The approval request lists base commits a merge would also bring |
 | `pos pause\|resume\|cancel RUN` | run control (via daemon if running) |
 | `pos review PROJECT [TASK]` | read-only code-review workflow |
 | `pos ask PROJECT ROLE "question"` | read-only consultation |

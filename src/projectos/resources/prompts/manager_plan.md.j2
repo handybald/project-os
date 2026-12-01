@@ -24,6 +24,10 @@
   `prepare` only if dependency installation needs it; npm installs with `--ignore-scripts`).
   Project OS validates and asks the human, then prepares dependencies, generates missing
   lockfiles and runs the checks itself — never ask the Developer or the human to do that.
+- If the working tree lacks code the task needs because it lives on another branch, ask a
+  decision naming that branch. Project OS can re-cut this run from it (no work is lost before
+  implementation): `pos resume {{ run_id }} --from plan --base <branch>`; say so in
+  `recommended_next_action` when you block for this reason.
 - Never instruct the Developer to write task records (Tasks/…, verification.md, plan.md),
   decisions or reports: Project OS persists those from the Developer's structured result. Ask
   for evidence in the result's `verification` items instead.

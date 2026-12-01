@@ -482,6 +482,62 @@ class Orchestrator:
         self._emit("run.resumed", self.store.get_run(run_id), f"{run_id} resumed at {state}")
         return f"queued at {state}"
 
+    def rebase_run(self, run_id: str, ref: str, actor: str = "cli") -> str:
+        """Re-cut a run's branch and worktree from another base (e.g. an unmerged feature
+        branch a human decided to build on). Only while the run has produced nothing: no
+        commits on its branch and no uncommitted changes, so no work can be lost."""
+        run = self.store.get_run(run_id)
+        status = RunStatus(run["status"])
+        if status not in (
+            RunStatus.BLOCKED,
+            RunStatus.FAILED,
+            RunStatus.PAUSED,
+            RunStatus.QUEUED,
+            RunStatus.INTERRUPTED,
+        ):
+            raise ConflictError(f"{run_id} is {status.value}; stop it before changing its base")
+        proj, _ = self._ctx(run["project"])
+        commit = git.git(
+            proj.root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}", check=False
+        ).strip()
+        if not commit:
+            raise ValidationError(f"{ref!r} is not a commit, branch or tag in {proj.id}")
+        cp = Checkpoint.model_validate_json(run["checkpoint"])
+        if cp.worktree and Path(cp.worktree).exists():
+            wt = Path(cp.worktree)
+            if cp.base_commit and git.head(wt) != cp.base_commit:
+                raise ConflictError(
+                    f"{run_id} already has commits on {cp.branch}; start a new run with "
+                    f"--base {ref} instead"
+                )
+            dirty = [
+                e["path"]
+                for e in git.uncommitted_changes(wt)
+                if not e["path"].startswith(".projectos/")
+            ]
+            if dirty:
+                raise ConflictError(
+                    f"{run_id} has uncommitted changes ({', '.join(dirty[:5])}); its base can "
+                    "only change before any work exists"
+                )
+            git.remove_worktree(proj.root, wt, force=True)
+        if cp.branch and git.branch_exists(proj.root, cp.branch):
+            if cp.base_commit and git.rev(proj.root, cp.branch) != cp.base_commit:
+                raise ConflictError(f"{cp.branch} has commits; refusing to re-cut it")
+            git.git(proj.root, "branch", "-D", cp.branch)
+        old = cp.base_commit
+        cp.base_ref, cp.worktree, cp.branch, cp.base_commit = ref, None, None, None
+        self.store.update_run(run_id, checkpoint=cp)
+        self.store.audit(
+            actor=actor,
+            channel=actor,
+            action="run.rebase",
+            target=run_id,
+            allowed=True,
+            detail={"ref": ref, "commit": commit, "previous_base": old},
+        )
+        return commit
+
     def supersede(self, run_id: str, by: str, actor: str = "cli") -> None:
         """Mark an implementation as replaced by a revision run. A pending integration
         approval is withdrawn (the run stops as cancelled); the branch and worktree stay."""
@@ -954,6 +1010,18 @@ class Orchestrator:
                     f"{name} ({r.get('role', '?')} via {r.get('provider', '?')}): "
                     f"{r.get('status')} — {r.get('summary', '')[:200]}"
                 )
+        target = self._target_branch(proj)
+        if cp.base_commit and git.branch_exists(proj.root, target):
+            extra = git.git(
+                proj.root, "log", "--oneline", f"{target}..{cp.base_commit}", check=False
+            ).splitlines()
+            if extra:
+                lines.append(
+                    f"Based on {cp.base_ref or cp.base_commit[:10]}, which is not on {target}: "
+                    f"merging also brings {len(extra)} commit(s) not made by this run: "
+                    + "; ".join(extra[:5])
+                    + (" …" if len(extra) > 5 else "")
+                )
         lines.append(f'Request corrections: pos revise {run["id"]} "<what to change>"')
         return self.decisions.create(
             project=proj.id,
@@ -1106,7 +1174,12 @@ class Orchestrator:
             return proj.root
         if not git.is_repo(proj.root):
             raise GitError(f"{proj.root} is not a git repository; isolated runs need git")
-        base = proj.config.git.base_branch or git.discover_base_branch(proj.root) or "HEAD"
+        base = (
+            cp.base_ref
+            or proj.config.git.base_branch
+            or git.discover_base_branch(proj.root)
+            or "HEAD"
+        )
         title = run["objective"] or run["id"]
         ttype = "feature"
         if run.get("task_id"):

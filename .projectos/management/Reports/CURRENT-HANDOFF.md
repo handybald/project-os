@@ -155,3 +155,6 @@ Commit Walletify's management layer and cleanup, install Flutter, then start rea
   `Reports/Backlog-DATE.md` (product decisions, ideas, notes) and syncs dashboards.
 - Shitpost Bot: BOT-001…BOT-012 created (backlog). Runs base on `main`, which lacks the
   feature/issue-2-reliable-scheduler commit (tests + scheduler) the evidence comes from.
+- Run-level base (`--base REF` on run/resume, `Orchestrator.rebase_run`): re-cut only before
+  any work; approval lists extra base commits. RUN-0025 (BOT-001) re-cut onto
+  feature/issue-2-reliable-scheduler per DEC-030 A.

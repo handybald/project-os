@@ -42,7 +42,7 @@ from projectos.exceptions import (
     RevisionSuggested,
     ValidationError,
 )
-from projectos.integrations import hooks, obsidian, secrets
+from projectos.integrations import git, hooks, obsidian, secrets
 from projectos.models.run import Checkpoint, RunStatus
 from projectos.models.task import TaskStatus
 from projectos.paths import RuntimePaths
@@ -748,6 +748,7 @@ def _start(
     detach: bool,
     independent: bool = False,
     providers: list[str] | None = None,
+    base: str | None = None,
 ) -> None:
     a = get_app()
     orch = Orchestrator(a)
@@ -755,6 +756,18 @@ def _start(
 
     overrides = ov.parse(providers)
     ov.validate(a, a.project(project), overrides)
+    if (
+        base
+        and not git.git(
+            a.project(project).root,
+            "rev-parse",
+            "--verify",
+            "-q",
+            f"{base}^{{commit}}",
+            check=False,
+        ).strip()
+    ):
+        fail(f"{base!r} is not a commit, branch or tag in {project}")
     try:
         rid = orch.create_run(
             project,
@@ -778,6 +791,9 @@ def _start(
         return
     if overrides:
         ov.set_for_run(a, rid, overrides, actor=_actor(), channel="cli")
+    if base:
+        commit = orch.rebase_run(rid, base, actor=_actor())
+        console.print(f"{rid}: based on {base} ({commit[:10]}) instead of the project base")
     run = a.store.get_run(rid)
     console.print(
         f"Run [bold]{rid}[/bold] ({workflow}) for {project}"
@@ -832,6 +848,9 @@ def run_cmd(
     provider: list[str] = typer.Option(
         [], "--provider", help="ROLE=PROVIDER for this run only (e.g. developer=codex)."
     ),
+    base: str | None = typer.Option(
+        None, "--base", help="Branch/commit to build on instead of the project base branch."
+    ),
 ) -> None:
     """Start a run: `pos run <project> "<objective>"` or `pos run <project> --task ID`.
 
@@ -844,7 +863,7 @@ def run_cmd(
         fail("provide an objective or --task")
     a = get_app()
     wf = resolve_workflow(a.workspace, a.project(project).config, profile, workflow)
-    _start(project, wf, objective or "", task, detach, independent, provider)
+    _start(project, wf, objective or "", task, detach, independent, provider, base)
 
 
 @app.command()
@@ -1105,10 +1124,18 @@ def resume(
     provider: list[str] = typer.Option(
         [], "--provider", help="ROLE=PROVIDER for this run only (e.g. developer=codex)."
     ),
+    base: str | None = typer.Option(
+        None,
+        "--base",
+        help="Re-cut the run's branch from this branch/commit first (only before any work).",
+    ),
 ) -> None:
     """Resume a paused/interrupted run, or continue a blocked run with --from STATE."""
     a = get_app()
     orch = Orchestrator(a)
+    if base:
+        commit = orch.rebase_run(run_id, base, actor=_actor())
+        console.print(f"{run_id}: branch re-cut from {base} ({commit[:10]})")
     if provider:
         from projectos.services import override_service as ov
 

@@ -75,3 +75,6 @@ class Checkpoint(BaseModel):
     run_components: list[dict[str, Any]] = Field(default_factory=list)
     component_gate: dict[str, Any] | None = None
     lock_hashes: dict[str, str] = Field(default_factory=dict)
+    # Commit-ish this run is based on instead of the project's base branch (human choice,
+    # e.g. a decision to build on an unmerged feature branch), and its name as given.
+    base_ref: str | None = None
