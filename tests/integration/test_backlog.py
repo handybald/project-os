@@ -58,7 +58,7 @@ PROPOSAL = {
         {
             "question": "Which platforms besides Instagram?",
             "options": ["None", "TikTok"],
-            "blocks": ["T6"],
+            "blocks": ["T1"],
         }
     ],
     "recommended_first": "T2",
