@@ -142,3 +142,7 @@ Commit Walletify's management layer and cleanup, install Flutter, then start rea
   or incomplete block. `pos resume RUN --from verification` re-verifies before evaluation.
 - Project-level `telegram.allow_remote_merge` (`pos configure P --allow-remote-merge`).
 
+- Walletify: `functions` component configured; RUN-0016 resumed `--from verification` (lockfile
+  generated, lint error returned to Codex and fixed, all checks green), evaluation approved,
+  integration commit ccd3d80 on the run branch, DEC-017 awaiting the owner. Integration secret
+  scan now ignores removed lines (false positive on deleted client key config).
