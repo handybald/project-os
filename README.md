@@ -204,5 +204,4 @@ Telegram: `/provider RUN-0015 developer=codex` (needs remote execution).
 
 ## License
 
-Not yet chosen (pending owner decision, see `.projectos/management/Decisions/`). Until a license is
-added, no rights are granted beyond viewing.
+MIT — see [LICENSE](LICENSE).
