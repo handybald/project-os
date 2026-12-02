@@ -133,6 +133,33 @@ def test_digest_keeps_errors_hidden_behind_long_info_output() -> None:
     assert "firebase_options.dart" in out and len(out) <= 3000
 
 
+def test_digest_keeps_flutter_assertion_message_test_name_and_frame() -> None:
+    raw = "\n".join(
+        ["INFO noise"] * 50
+        + [
+            "══╡ EXCEPTION CAUGHT BY FLUTTER TEST FRAMEWORK ╞════",
+            "The following assertion was thrown running a test:",
+            "pumpAndSettle timed out",
+            "",
+            "When the exception was thrown, this was the stack:",
+            "#0      WidgetTester.pumpAndSettle "
+            "(package:flutter_test/src/widget_tester.dart:717:11)",
+            "#2      main.<anonymous closure> (file:///wt/test/guest_upgrade_flow_test.dart:58:9)",
+            "00:03 +1 -1: /wt/test/guest_upgrade_flow_test.dart: Register guest upgrade: merge [E]",
+            "  Test failed. See exception logs above.",
+        ]
+        + ["00:14 +3 -6: /wt/test/x_test.dart: shows failure banner"]
+        + ["00:30 +342 -6: Some tests failed."]
+    )
+    out = digest_output(raw)
+    assert "pumpAndSettle timed out" in out
+    assert "guest_upgrade_flow_test.dart:58" in out
+    assert "Register guest upgrade: merge [E]" in out
+    diag = out.split("[last lines]")[0]
+    assert "widget_tester.dart" not in diag  # framework frames are noise
+    assert "shows failure banner" not in diag  # a passing test
+
+
 def test_corrective_developer_gets_failure_details_and_state(ctx: Ctx) -> None:
     ctx.configure(test_commands=[PASS])
     ctx.scenario(

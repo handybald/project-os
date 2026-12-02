@@ -154,11 +154,48 @@ def _tracked_at(cwd: Path, commit: str, rel: str) -> bool:
     return bool(git.git(cwd, "ls-tree", "--name-only", commit, "--", rel, check=False).strip())
 
 
-def digest_output(text: str, limit: int = 3000) -> str:
+_PROJECT_FRAME_RE = re.compile(r"(?:file://)?\S*/(?:test|tests|lib|src)/\S+?:\d+")
+_FRAMEWORK_FRAME_RE = re.compile(
+    r"package:(?:flutter|flutter_test|test_api|stack_trace|async|matcher)\b|\(dart:|site-packages/"
+)
+_FAILED_TEST_RE = re.compile(r"\[E\]\s*$|^\s*FAILED\b|^\s*✗|^\s*not ok\b")
+# Test-runner progress lines of passing tests (e.g. Flutter "00:14 +3 -6: path: name").
+_PROGRESS_RE = re.compile(r"^\d\d:\d\d \+\d+(?: ~\d+)?(?: -\d+)?: ")
+
+
+def digest_output(text: str, limit: int = 4000) -> str:
     """Diagnostic lines first (errors/failures), then the tail — so a long list of
-    infos or passing tests can never hide the actual failure."""
+    infos or passing tests can never hide the actual failure.
+
+    Each diagnostic line keeps the two lines that follow it (frameworks often print the
+    actual message on the next line, e.g. Flutter's "The following assertion was thrown…"),
+    plus failing-test names and stack frames in the project's own files. Repeated identical
+    lines (the same failure in several tests) appear once."""
     lines = text.splitlines()
-    diag = [ln for ln in lines if _DIAG_RE.search(ln)][:40]
+    picked: list[int] = []
+    for i, ln in enumerate(lines):
+        if _FAILED_TEST_RE.search(ln) or (
+            _PROJECT_FRAME_RE.search(ln) and not _FRAMEWORK_FRAME_RE.search(ln)
+        ):
+            picked.append(i)
+        elif _DIAG_RE.search(ln):
+            picked.append(i)
+            picked += [j for j in range(i + 1, min(i + 3, len(lines))) if lines[j].strip()]
+    diag: list[str] = []
+    seen: set[str] = set()
+    for i in sorted(set(picked)):
+        ln = lines[i]
+        if ln in seen or _FRAMEWORK_FRAME_RE.search(ln):
+            continue
+        if (
+            _PROGRESS_RE.match(ln)
+            and not _FAILED_TEST_RE.search(ln)
+            and "Some tests failed" not in ln
+        ):
+            continue
+        seen.add(lines[i])
+        diag.append(lines[i])
+    diag = diag[:60]
     tail = "\n".join(lines[-15:])
     head = "\n".join(diag)
     out = f"[diagnostic lines]\n{head}\n[last lines]\n{tail}" if diag else tail
