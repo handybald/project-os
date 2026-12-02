@@ -23,6 +23,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from projectos.core.task_manager import TaskManager
+from projectos.exceptions import ProjectOSError
 from projectos.exceptions import ValidationError as POSValidationError
 from projectos.integrations import obsidian
 from projectos.models.task import TaskStatus
@@ -105,7 +106,9 @@ def _similar(a: str, b: str) -> bool:
 def _evidence_exists(root: Path, evidence: list[str]) -> bool:
     for item in evidence:
         token = (item.strip().split() or [""])[0].strip("`'\"(),")
-        path = token.split(":", 1)[0].lstrip("./")
+        path = token.split(":", 1)[0]
+        while path.startswith("./"):
+            path = path[2:]
         if path and ".." not in path.split("/") and (root / path).exists():
             return True
     return False
@@ -231,8 +234,14 @@ async def generate(app: App, project: str, guidance: str = "") -> tuple[Proposal
     )
     if result.status.value != "success":
         raise POSValidationError(f"backlog generation: {result.status.value}: {result.summary}")
-    proposal = validate(proj, parse(result.details))
-    path = save(app, project, proposal, {"summary": result.summary, "generated_at": _now()})
+    raw = parse(result.details)
+    proposal = validate(proj, raw)
+    path = save(
+        app,
+        project,
+        proposal,
+        {"summary": result.summary, "generated_at": _now(), "raw": raw.model_dump()},
+    )
     return proposal, path
 
 
@@ -242,6 +251,8 @@ def apply(app: App, path: Path, *, actor: str) -> dict[str, Any]:
     if meta.get("applied_at"):
         raise POSValidationError(f"{path.name} was already applied at {meta['applied_at']}")
     proj = app.project(project)
+    if meta.get("raw"):  # validate the Manager's original proposal again (rules may improve)
+        proposal = Proposal.model_validate(meta["raw"])
     proposal = validate(proj, proposal)  # again: tasks may have been created since
     tm = TaskManager(proj)
     ids: dict[str, str] = {}
@@ -272,6 +283,8 @@ def apply(app: App, path: Path, *, actor: str) -> dict[str, Any]:
             },
         )
         ids[t.key] = task.meta.id
+    decisions = open_decisions(app, project, proposal, ids)
+    meta["decisions"] = decisions
     report = _report(proj, proposal, ids, path.name)
     atomic_write(proj.mgmt / "Reports" / f"Backlog-{_now()[:10]}.md", report)
     meta["applied_at"] = _now()
@@ -290,6 +303,7 @@ def apply(app: App, path: Path, *, actor: str) -> dict[str, Any]:
     synced = obsidian.sync(app)
     return {
         "created": ids,
+        "decisions": decisions,
         "report": f"Reports/Backlog-{_now()[:10]}.md",
         "synced": synced,
         "proposal": proposal,
@@ -348,3 +362,93 @@ def _report(proj: ProjectHandle, p: Proposal, ids: dict[str, str], source: str) 
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+# ------------------------------------------------------------ product decisions
+
+LETTERS = "ABCDEFGH"
+
+
+def open_decisions(
+    app: App, project: str, proposal: Proposal, ids: dict[str, str]
+) -> dict[str, list[str]]:
+    """Create a pending decision per open product question (skipping ones that already
+    exist). Answering it (CLI `pos decide`, Telegram) writes the answer into the blocked
+    tasks' Requirements. Returns {decision id: [blocked task ids]}."""
+    from projectos.core.decision_manager import DecisionManager
+    from projectos.models.decision import DecisionOption
+
+    dm = DecisionManager(app.store)
+    asked = {d.question for d in app.store.list_decisions(status=None, project=project)}
+    out: dict[str, list[str]] = {}
+    for q in proposal.product_decisions:
+        if q.question in asked:
+            continue
+        tasks = [
+            ids.get(k, k) for k in q.blocks if ids.get(k, k).startswith(proj_prefix(app, project))
+        ]
+        options = [
+            DecisionOption(id=LETTERS[i], label=o[:300]) for i, o in enumerate(q.options[:7])
+        ]
+        options.append(DecisionOption(id="other", label="Other: give your answer with --note"))
+        d = dm.create(
+            project=project,
+            question=q.question,
+            context=(q.context + ("\n\nBlocks: " + ", ".join(tasks) if tasks else "")).strip(),
+            options=options,
+            task_id=tasks[0] if tasks else None,
+            risk="low",
+            scope="backlog:" + ",".join(tasks),
+            ttl_hours=24 * 60,
+        )
+        out[d.id] = tasks
+    return out
+
+
+def proj_prefix(app: App, project: str) -> str:
+    return app.project(project).config.project.task_prefix + "-"
+
+
+def record_answer(app: App, decision: Any) -> list[str]:
+    """Write a resolved backlog product decision into the tasks it blocks."""
+    tasks = [t for t in decision.scope.removeprefix("backlog:").split(",") if t]
+    opt = decision.option(decision.resolved_option or "")
+    answer = opt.label if opt and opt.id != "other" else ""
+    if decision.resolution_note:
+        answer = f"{answer} — {decision.resolution_note}" if answer else decision.resolution_note
+    proj = app.project(decision.project)
+    tm = TaskManager(proj)
+    updated = []
+    for tid in tasks:
+        try:
+            task = tm.load(tid)
+        except ProjectOSError:  # a task removed since; nothing to update
+            continue
+        line = f"- {decision.question} → **{answer or decision.resolved_option}** ({decision.id})"
+        req = task.sections.get("Requirements", "").rstrip()
+        task.sections["Requirements"] = f"{req}\n{line}".strip()
+        ctx = task.sections.get("Context", "")
+        task.sections["Context"] = ctx.replace(
+            f"- {decision.question}", f"- (answered in {decision.id}) {decision.question}"
+        )
+        tm.save(task)
+        updated.append(tid)
+    return updated
+
+
+def decisions_for(app: App, path: Path) -> dict[str, list[str]]:
+    """Create decisions for an already-applied proposal's open product questions."""
+    project, proposal, meta = load(path)
+    if not meta.get("applied_at"):
+        raise POSValidationError(f"{path.name} is not applied yet; `pos backlog apply` asks them")
+    if meta.get("raw"):
+        proposal = Proposal.model_validate(meta["raw"]).model_copy(
+            update={"product_decisions": proposal.product_decisions}
+        )
+    out = open_decisions(app, project, proposal, meta.get("created", {}))
+    meta["decisions"] = {**meta.get("decisions", {}), **out}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["meta"] = meta
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    obsidian.sync(app)
+    return out

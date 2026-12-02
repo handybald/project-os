@@ -709,6 +709,11 @@ class Orchestrator:
                 self.decisions.write_record(self.app.project(d.project), resolved)
         if run:
             self._continue_after_gate(run, resolved)
+        elif resolved.scope.startswith("backlog:"):
+            from projectos.services.backlog_service import record_answer
+
+            with contextlib.suppress(Exception):
+                record_answer(self.app, resolved)
         return resolved
 
     def _continue_after_gate(self, run: dict[str, Any], resolved: DecisionRequest) -> None:

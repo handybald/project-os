@@ -129,3 +129,42 @@ def test_dependency_cycle_is_broken(ctx: Ctx) -> None:
     keys = [t.key for t in v.tasks]
     for t in v.tasks:
         assert all(keys.index(d) < keys.index(t.key) for d in t.depends_on)
+
+
+def test_dotfile_evidence_counts_and_questions_become_answerable_decisions(ctx: Ctx) -> None:
+    from projectos.core.orchestrator import Orchestrator
+
+    (ctx.repo / ".gitignore").write_text("lib/\n")
+    p = {
+        "tasks": [
+            task("A", "Anchor the lib ignore pattern", evidence=[".gitignore:1 — unanchored lib/"]),
+            task(
+                "B",
+                "Fill the project overview document",
+                type="docs",
+                evidence=[".projectos/management/Overview.md:1-5 — placeholder"],
+            ),
+        ],
+        "product_decisions": [
+            {
+                "question": "Which overview audience?",
+                "options": ["Owners", "Agents"],
+                "blocks": ["B"],
+            }
+        ],
+    }
+    scenario(ctx, p)
+    proposal, path = asyncio.run(bs.generate(ctx.app, "demo"))
+    assert [t.key for t in proposal.tasks] == ["A", "B"]  # dot-paths are real evidence
+    out = bs.apply(ctx.app, path, actor="owner")
+    ((did, blocked),) = out["decisions"].items()
+    assert blocked == [out["created"]["B"]]
+    orch = Orchestrator(ctx.app)
+    d = orch.decisions.get(did)
+    assert [o.id for o in d.options] == ["A", "B", "other"] and d.scope.startswith("backlog:")
+    orch.resolve_decision(did, "other", actor="owner", note="Both, owners first")
+    t = TaskManager(ctx.project).load(blocked[0])
+    assert "Which overview audience? → **Both, owners first**" in t.sections["Requirements"]
+    assert f"(answered in {did})" in t.sections["Context"]
+    # Asking again for the same proposal creates nothing new.
+    assert bs.decisions_for(ctx.app, path) == {}

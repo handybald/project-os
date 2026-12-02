@@ -1844,6 +1844,37 @@ def backlog_apply(
     out = bs.apply(a, path, actor=_actor())
     _show_proposal(out["proposal"], out["created"])
     console.print(f"created {len(out['created'])} backlog task(s); report {out['report']}")
+    _show_backlog_decisions(out["decisions"])
+
+
+def _show_backlog_decisions(decisions: dict[str, list[str]]) -> None:
+    if not decisions:
+        return
+    console.print(
+        "Open product questions (answer: pos decide DEC --option X [--note '…'], "
+        "or Telegram; the answer is written into the blocked tasks):"
+    )
+    for did, tasks in decisions.items():
+        console.print(f"  {did} → blocks {', '.join(tasks) or '—'}")
+
+
+@backlog_app.command("decisions")
+def backlog_decisions(
+    project: str = typer.Argument(...),
+    proposal: Path | None = typer.Option(None, "--proposal", help="Default: the latest."),
+) -> None:
+    """Turn an applied proposal's open product questions into answerable decisions."""
+    from projectos.services import backlog_service as bs
+
+    a = get_app()
+    path = proposal or bs.latest(a, project)
+    if path is None:
+        fail(f"no saved proposal for {project}")
+        return
+    out = bs.decisions_for(a, path)
+    if not out:
+        console.print("no new questions (already asked, or none in this proposal)")
+    _show_backlog_decisions(out)
 
 
 @backlog_app.command("show")
