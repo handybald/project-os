@@ -2,12 +2,22 @@
 {% block role_title %}Manager (initial backlog from onboarding results){% endblock %}
 {% block objective %}Propose the initial backlog for **{{ project.name }}**: confirmed bugs, incomplete
 functionality, technical debt, security concerns and realistic improvements, as small,
-independently executable tasks. {{ objective }}{% endblock %}
+independently executable tasks.
+
+Owner's request (authoritative scope when it names specific work):
+
+> {{ objective }}{% endblock %}
 {% block rules %}- Start from the onboarding report, the project documents and the existing tasks below. Do
   NOT repeat onboarding or audit the whole repository: open only the files needed to confirm
   or locate a finding (entry points, README/setup docs, tests, the modules a finding is about).
 - A task is **confirmed** only when you saw the evidence yourself: cite `path` or `path:line`
   plus what you observed. Anything you did not confirm goes to `ideas`, never to `tasks`.
+- When the owner's request below asks for specific new work (features, screens, flows), that
+  request — together with accepted decisions (DEC-…) and Knowledge notes — is the scope: plan
+  only that work, not unrelated findings. Such a task is confirmed when it implements the
+  request or an accepted decision; its evidence cites the decision and the existing files it
+  changes or extends (verified by you). Unsettled parameters (limits, thresholds, copy) go to
+  `product_decisions`, not into acceptance criteria.
 - Do not invent product requirements. If a task depends on a product choice the repository
   does not settle, put the question in `product_decisions` (and reference the task keys it
   blocks) instead of choosing.
