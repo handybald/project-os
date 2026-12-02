@@ -679,6 +679,33 @@ def task_show(task_id: str, as_json: bool = typer.Option(False, "--json")) -> No
     console.print(tm.task_path(task_id).read_text(encoding="utf-8"), markup=False)
 
 
+LOG_LIMIT = 12_000
+
+
+def _read_logs(paths: list[str]) -> str:
+    """Log files (or '-' for stdin) as a redacted Markdown block for a task or revision.
+    Long logs keep their error lines with context plus the tail (same digest the agents get
+    for verification output)."""
+    from projectos.core.orchestrator import digest_output
+
+    blocks = []
+    for path in paths:
+        if path == "-":
+            text, name = sys.stdin.read(), "stdin"
+        else:
+            f = Path(path).expanduser()
+            if not f.is_file():
+                fail(f"log file not found: {path}")
+            text, name = f.read_text(encoding="utf-8", errors="replace"), f.name
+        text = redact(text)
+        note = ""
+        if len(text) > LOG_LIMIT:
+            note = f" (long log: error lines and the end, from {len(text):,} characters)"
+            text = digest_output(text, LOG_LIMIT)
+        blocks.append(f"Log `{name}`{note}, secrets redacted:\n\n```text\n{text.strip()}\n```")
+    return "\n\n".join(blocks)
+
+
 @task_app.command("create")
 def task_create(
     project: str,
@@ -693,6 +720,9 @@ def task_create(
     depends: list[str] = typer.Option([], "--depends"),
     ready: bool = typer.Option(False, "--ready", help="Create in 'ready' state (needs criteria)."),
     milestone: str | None = typer.Option(None),
+    log: list[str] = typer.Option(
+        [], "--log", help="Attach a log file to the task's Context ('-' = stdin). Repeatable."
+    ),
 ) -> None:
     """Create a task file with validated frontmatter."""
     a = get_app()
@@ -706,6 +736,7 @@ def task_create(
         acceptance_criteria=criterion,
         dependencies=depends,
         milestone=milestone,
+        sections={"Context": _read_logs(log)} if log else None,
     )
     console.print(f"Created {t.id}: {t.meta.title} [{t.meta.status.value}]")
 
@@ -927,6 +958,9 @@ def revise(
         None, "--replaces", help="Cancel this task: it only asked for this correction."
     ),
     detach: bool = typer.Option(False, "--detach"),
+    log: list[str] = typer.Option(
+        [], "--log", help="Attach a log file to the feedback ('-' = stdin). Repeatable."
+    ),
 ) -> None:
     """Request corrections to an existing implementation (same task, branch and worktree).
 
@@ -935,6 +969,8 @@ def revise(
     (while the branch exists)."""
     if manager and direct:
         fail("use either --manager or --direct")
+    if log:
+        feedback = f"{feedback}\n\n{_read_logs(log)}"
     _revise(
         ref, feedback, "manager" if manager else "direct" if direct else "auto", replaces, detach
     )

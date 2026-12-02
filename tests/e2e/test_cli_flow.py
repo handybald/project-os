@@ -95,3 +95,34 @@ def test_errors_have_nonzero_exit(pos, tmp_path: Path) -> None:  # type: ignore[
     st.clear()
     res = CliRunner().invoke(app, ["decide", "DEC-999", "--option", "A"])
     assert res.exit_code == 3
+
+
+def test_task_create_attaches_log_file_safely(pos, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    ws, repo = tmp_path / "ws", make_repo(tmp_path / "demo")
+    pos("workspace", "init", str(ws))
+    pos("init", str(repo), "--id", "demo", "--prefix", "DEM")
+    log = tmp_path / "bug.log"
+    log.write_text(
+        "W/x( 1): at RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:580)\n"
+        "W/m( 1): Deleting an ApkAssets object '<empty> and /data/app/x.apk'\n"
+        "E/[Purchases] - ERROR( 1): message='not allowed'\n"
+        "token=ghp_abcdefghijklmnopqrstuvwxyz0123456789\n"
+        "Lost connection to device.\n"
+    )
+    out = pos(
+        "task",
+        "create",
+        "demo",
+        "-t",
+        "Guest portfolio crash",
+        "--type",
+        "bug",
+        "--objective",
+        "App dies on the guest portfolio",
+        "--log",
+        str(log),
+    )
+    tid = re.search(r"DEM-\d+", out).group(0)  # type: ignore[union-attr]
+    text = next((repo / ".projectos/management/Tasks").glob(f"{tid}/task.md")).read_text()
+    assert "'<empty> and /data/app/x.apk'" in text and "Lost connection to device." in text
+    assert "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in text

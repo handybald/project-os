@@ -16,6 +16,7 @@ Exit codes: 0 ok · 1 generic · 2 config · 3 not found · 4 validation · 5 po
 | `pos configure PROJECT --test-cmd '["pytest","-q"]' --provider role=prov --autonomy N [--allow-remote-merge]` | edit project config (`--allow-remote-merge`: Telegram merge for this project) |
 | `pos tasks [PROJECT] [--status S] [--all]` | list tasks |
 | `pos task show\|create\|validate\|status` | task operations |
+| `pos task create P -t T --type bug --objective O --log FILE` / `pos revise RUN "feedback" --log FILE` | attach a log file (or `-` for stdin, e.g. `pbpaste \| pos … --log -`); redacted, long logs reduced to error lines + tail |
 | `pos plan PROJECT "objective"` | planning workflow (read-only) |
 | `pos run PROJECT "objective" [--workflow W] [--detach] [--independent]` / `pos run PROJECT --task ID` | start a run (asks to revise instead when the request refers to another run's implementation) |
 | `pos run status RUN` / `pos runs` / `pos logs RUN [--full]` | inspect runs |
