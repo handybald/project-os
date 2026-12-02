@@ -32,6 +32,8 @@ Exit codes: 0 ok · 1 generic · 2 config · 3 not found · 4 validation · 5 po
 | `pos daemon start [--foreground] [--no-telegram]\|status\|stop\|logs\|install-service [--dry-run]\|uninstall-service` | daemon |
 | `pos telegram configure [--user-id N] [--store-token] [--allow-remote-execution] [--allow-remote-approval]\|enable\|disable\|status\|doctor` | Telegram |
 | `pos providers list` / `pos providers smoke NAME --yes` | adapters; explicit live smoke test |
+| `pos autopilot on\|off\|status PROJECT [--include-backlog] [--max-per-day N] [--profile P]` | daemon starts eligible to-do tasks one at a time; humans answer decisions and approve |
+| `pos configure PROJECT --profile tested` / `--merge-gate [--merge-cmd J]` | independent QA acceptance step; verify the merge result before every merge |
 | `pos backlog generate PROJECT [--guidance T] [--apply]` / `pos backlog apply PROJECT [--proposal F]` / `pos backlog show PROJECT` | read-only Manager proposal from onboarding results; Project OS keeps only evidence-backed, non-duplicate items as backlog tasks; ideas and product questions go to `Reports/Backlog-DATE.md` |
 | `pos components add PROJECT NAME [--path DIR] [--detect] [--network none\|prepare] [--lock-cmd J --lock-file F --lock-manifest M] [--prepare J] [--lint J] [--typecheck J] [--test J] [--artifact P] [--trigger G] [--timeout S]` / `pos components list\|remove` | component-aware verification run by Project OS in the component's directory |
 | `pos paths grant RUN\|TASK PATH… --reason R [--hours N]` / `pos paths revoke\|list RUN\|TASK` | scoped, expiring authorization for exact protected paths (CI workflows); prohibited paths are refused |

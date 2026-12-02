@@ -37,3 +37,9 @@ Verified = exercised by the automated test suite. Everything else is stated expl
   verification commands. Network is scoped through package-manager settings (offline for every
   phase except lock/prepare of components declared `network: prepare`); a project's own
   scripts could still open connections. Credentials are stripped from the environment.
+- **QA tester**: the `tested` profile's QA agent reads code, diffs and test output and may run
+  configured verification commands; it cannot operate an emulator or device. UI behaviour it
+  cannot verify is returned as manual test steps for a human.
+- **Autopilot** starts tasks only while the daemon runs, one per project at a time, within
+  `max_runs_per_day`; agent cost is not budgeted beyond that limit.
+

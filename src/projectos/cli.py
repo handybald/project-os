@@ -576,6 +576,17 @@ def configure(
         "--allow-remote-merge/--no-remote-merge",
         help="Telegram merge for this project (also needs workspace allow_remote_approval).",
     ),
+    profile: str | None = typer.Option(
+        None, "--profile", help="Default workflow profile: fast | tested | standard | strict."
+    ),
+    merge_gate: bool | None = typer.Option(
+        None,
+        "--merge-gate/--no-merge-gate",
+        help="Verify the merge result (all checks, all components) before every merge.",
+    ),
+    merge_cmd: list[str] = typer.Option(
+        [], "--merge-cmd", help="Extra JSON argv the merge gate runs (e.g. a build)."
+    ),
 ) -> None:
     """Update a project's .projectos/config.yaml (validated; commands are argv arrays)."""
     a = get_app()
@@ -609,6 +620,12 @@ def configure(
         cfg.execution.autonomy_level = autonomy
     if allow_local_commits is not None:
         cfg.execution.allow_local_commits = allow_local_commits
+    if profile is not None:
+        cfg.workflow_profile = profile  # type: ignore[assignment]
+    if merge_gate is not None:
+        cfg.quality.merge_gate = merge_gate
+    if merge_cmd:
+        cfg.quality.merge_commands = parse(merge_cmd)
     if allow_remote_merge is not None:
         cfg.telegram.allow_remote_merge = allow_remote_merge
         a.store.audit(
@@ -865,7 +882,7 @@ def run_cmd(
     objective: str | None = typer.Argument(None),
     task: str | None = typer.Option(None, "--task"),
     profile: str | None = typer.Option(
-        None, "--profile", "-p", help="fast (default) | standard | strict"
+        None, "--profile", "-p", help="fast (default) | tested (+QA) | standard | strict"
     ),
     workflow: str | None = typer.Option(None, "--workflow", help="Explicit workflow name."),
     detach: bool = typer.Option(
@@ -1815,6 +1832,77 @@ def providers_override(
     else:
         prov = ov.set_for_task(a, target.upper(), overrides, actor=_actor(), channel="cli")
         console.print(f"{target.upper()}: {prov or 'weighted routing'} (applies to its runs)")
+
+
+autopilot_app = typer.Typer(
+    help="Autopilot: the daemon starts eligible to-do tasks itself; you answer decisions "
+    "and approve.",
+    no_args_is_help=True,
+)
+app.add_typer(autopilot_app, name="autopilot")
+
+
+def _set_autopilot(project: str, **changes: Any) -> None:
+    a = get_app()
+    proj = a.project(project)
+    cfg = proj.config.model_copy(deep=True)
+    for k, v in changes.items():
+        if v is not None:
+            setattr(cfg.autopilot, k, v)
+    ProjectConfig.model_validate(cfg.model_dump())
+    atomic_write(proj.root / ".projectos" / "config.yaml", dump_yaml(cfg))
+    a.store.audit(
+        actor=_actor(),
+        channel="cli",
+        action="autopilot.configure",
+        target=project,
+        allowed=True,
+        detail={k: v for k, v in changes.items() if v is not None},
+    )
+
+
+@autopilot_app.command("on")
+def autopilot_on(
+    project: str = typer.Argument(...),
+    include_backlog: bool | None = typer.Option(
+        None, "--include-backlog/--ready-only", help="Also start tasks still in backlog."
+    ),
+    max_per_day: int | None = typer.Option(None, "--max-per-day", min=1, max=50),
+    profile: str | None = typer.Option(None, "--profile", help="fast | tested | standard"),
+) -> None:
+    """Enable the autopilot for a project (the daemon must be running)."""
+    _set_autopilot(
+        project,
+        enabled=True,
+        include_backlog=include_backlog,
+        max_runs_per_day=max_per_day,
+        profile=profile,
+    )
+    autopilot_status(project)
+
+
+@autopilot_app.command("off")
+def autopilot_off(project: str = typer.Argument(...)) -> None:
+    """Disable the autopilot (running tasks continue; nothing new starts)."""
+    _set_autopilot(project, enabled=False)
+    console.print(f"{project}: autopilot off")
+
+
+@autopilot_app.command("status")
+def autopilot_status(project: str = typer.Argument(...)) -> None:
+    """What the autopilot would start next, and why other tasks wait."""
+    from projectos.services import autopilot_service as ap
+
+    st = ap.status(get_app(), project)
+    console.print(
+        f"{project}: autopilot {'ON' if st['enabled'] else 'off'} · "
+        f"{'ready + backlog' if st['include_backlog'] else 'ready only'} · "
+        f"{st['started_today']}/{st['max_runs_per_day']} started today"
+        + (f" · busy: {', '.join(st['busy'])}" if st["busy"] else "")
+    )
+    console.print("next: " + (", ".join(st["next"]) or "—"))
+    for tid, why in sorted(st["skipped"].items()):
+        console.print(f"  {tid}: {why}")
 
 
 backlog_app = typer.Typer(

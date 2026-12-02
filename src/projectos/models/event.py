@@ -33,6 +33,7 @@ EventType = Literal[
     "authentication.required",
     "host.started",
     "host.stopped",
+    "autopilot.started",
 ]
 
 

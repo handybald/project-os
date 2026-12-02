@@ -112,6 +112,7 @@ class Daemon:
     async def _loop(self) -> None:
         while not self.stopping.is_set():
             self._reap()
+            self._autopilot()
             self._schedule()
             if self._telegram is not None:
                 with contextlib.suppress(Exception):
@@ -160,6 +161,20 @@ class Daemon:
         os.close(self._lock_fd)
 
     # ------------------------------------------------------------ scheduling
+    def _autopilot(self, every: float = 30.0) -> None:
+        """Queue the next eligible task of autopilot projects (services/autopilot_service)."""
+        now = time.monotonic()
+        if now - getattr(self, "_autopilot_at", 0.0) < every:
+            return
+        self._autopilot_at = now
+        from projectos.services import autopilot_service
+
+        try:
+            for rid in autopilot_service.tick(self.app, self.orch):
+                log.info("autopilot queued %s", rid)
+        except Exception as exc:  # never let autopilot stop the daemon
+            log.error("autopilot tick failed: %r", exc)
+
     def _reap(self) -> None:
         for rid, (_p, task, _ev) in list(self.active.items()):
             if task.done():

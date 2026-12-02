@@ -165,6 +165,21 @@ can be derived, verification is reported **incomplete**, never passed. After con
 checks for a run stopped at evaluation: `pos resume RUN --from verification` (no agent call
 until evaluation).
 
+**Autopilot, tester, merge gate.**
+- `pos autopilot on walletify [--include-backlog] [--max-per-day 4] [--profile tested]`: the
+  daemon starts the next eligible task itself (one at a time; `ready` tasks, or backlog too;
+  dependencies must be done and merged; tasks with open product questions wait). You only
+  answer decisions and approve. `pos autopilot status walletify` explains what starts next and
+  why others wait; Telegram `/autopilot walletify on|off|status`. A stopped run moves its task
+  to `blocked`; it is never retried automatically.
+- `tested` profile (`pos configure walletify --profile tested`): after verification an
+  independent QA agent tests every acceptance criterion against the diff and the test
+  evidence, rejects with reproducible findings, and lists manual test steps that appear in the
+  approval request. It cannot operate a device; manual steps stay yours.
+- Merge gate (`pos configure walletify --merge-gate [--merge-cmd '["flutter","build","apk","--debug"]']`):
+  every merge first builds the merge result in a temporary worktree and runs all checks there
+  (base commands, every component, merge commands); nothing lands unless all pass.
+
 ## Using real agents
 
 ```bash

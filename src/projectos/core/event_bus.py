@@ -24,6 +24,7 @@ NOTIFICATION_KEYS = {
     "authentication.required": "authentication_required",
     "agent.started": "agent_started",
     "test.failed": "test_failed",
+    "autopilot.started": "autopilot",
 }
 
 Subscriber = Callable[[Event], None]

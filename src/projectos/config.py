@@ -117,6 +117,7 @@ class NotificationSettings(Strict):
     authentication_required: bool = True
     agent_started: bool = False
     test_failed: bool = False
+    autopilot: bool = True  # a task was started by the autopilot
 
 
 class TelegramSettings(Strict):
@@ -141,9 +142,10 @@ class ApprovalSettings(Strict):
     merge: bool = True
 
 
-Profile = Literal["fast", "standard", "strict"]
+Profile = Literal["fast", "tested", "standard", "strict"]
 PROFILE_WORKFLOWS: dict[str, str] = {
     "fast": "fast",
+    "tested": "tested",  # fast + independent QA acceptance test
     "standard": "standard",
     "strict": "feature-development",
 }
@@ -319,6 +321,34 @@ class ProjectTelegram(Strict):
     allow_remote_merge: bool = False
 
 
+class AutopilotSettings(Strict):
+    """The daemon starts the next eligible task by itself; humans are asked only for
+    decisions and approvals. Off unless enabled per project."""
+
+    enabled: bool = False
+    # Also pick tasks still in `backlog` (not only `ready`).
+    include_backlog: bool = False
+    max_runs_per_day: int = Field(default=4, ge=1, le=50)
+    # Profile for autopilot runs (default: the project's profile).
+    profile: Profile | None = None
+
+
+class QualitySettings(Strict):
+    """Gates applied when merging into the target branch."""
+
+    # Before `pos merge` lands anything, Project OS builds the merge result in a temporary
+    # worktree and runs ALL verification there (base commands, every component, and
+    # `merge_commands`). Nothing is merged unless everything passes.
+    merge_gate: bool = False
+    merge_commands: list[list[str]] = Field(default_factory=list)
+    merge_timeout_seconds: int = Field(default=1800, ge=60, le=7200)
+
+    @field_validator("merge_commands", mode="before")
+    @classmethod
+    def _argv(cls, v: Any) -> Any:
+        return VerificationSettings._argv(v)
+
+
 class ProjectConfig(Strict):
     schema_version: Literal[1] = 1
     project: ProjectInfo
@@ -329,6 +359,8 @@ class ProjectConfig(Strict):
     approval: ApprovalSettings = Field(default_factory=ApprovalSettings)
     telegram: ProjectTelegram = Field(default_factory=ProjectTelegram)
     management: ManagementSettings = Field(default_factory=ManagementSettings)
+    autopilot: AutopilotSettings = Field(default_factory=AutopilotSettings)
+    quality: QualitySettings = Field(default_factory=QualitySettings)
     # Default workflow profile for this project (overrides the workspace default).
     workflow_profile: Profile | None = None
     # Context references always included for this project (relative to repo root).
@@ -482,5 +514,5 @@ def resolve_workflow(
         return workflow
     chosen = profile or (proj.workflow_profile if proj else None) or ws.workspace.default_profile
     if chosen not in PROFILE_WORKFLOWS:
-        raise ConfigError(f"unknown profile {chosen!r}; use fast, standard or strict")
+        raise ConfigError(f"unknown profile {chosen!r}; use fast, tested, standard or strict")
     return PROFILE_WORKFLOWS[chosen]

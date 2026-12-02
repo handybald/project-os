@@ -158,3 +158,15 @@ Commit Walletify's management layer and cleanup, install Flutter, then start rea
 - Run-level base (`--base REF` on run/resume, `Orchestrator.rebase_run`): re-cut only before
   any work; approval lists extra base commits. RUN-0025 (BOT-001) re-cut onto
   feature/issue-2-reliable-scheduler per DEC-030 A.
+
+## 2026-12-03 — Autopilot, QA tester, merge gate
+
+- `services/autopilot_service.py` + daemon `_autopilot` (30 s): per-project `autopilot`
+  config; one task at a time; deps done+merged; open backlog questions wait; daily cap.
+  CLI `pos autopilot`, Telegram `/autopilot`, event `autopilot.started`.
+- `tested` profile/workflow: QA acceptance state (role qa, review) between verification and
+  evaluation; manual test steps copied into the approval request.
+- `quality.merge_gate` + `merge_commands` (`services/merge_gate.py`): merge result verified in
+  a temporary worktree before `pos merge` lands anything.
+- `--log FILE` for task create/revise; failure digest keeps assertion messages.
+

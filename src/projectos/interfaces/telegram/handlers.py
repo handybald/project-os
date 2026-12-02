@@ -44,6 +44,7 @@ HELP = """Project OS remote control
 /reject <run-id> — reject a run's changes
 /revise <run-id> <feedback> — request corrections to an implementation (needs remote execution)
 /provider <run-id|task-id> <role>=<provider> — provider for that run/task only ('auto' clears)
+/autopilot <project> [on|off|status] — start eligible to-do tasks automatically
 /report [project] · /health
 /ask <project> <role> <question> — read-only consultation"""
 
@@ -307,6 +308,42 @@ class TelegramCore:
         self._require_exec(self.app.project_for_task(target).id)
         prov = ov.set_for_task(self.app, target, overrides, actor=actor, channel="telegram")
         return [Reply(f"{target}: {prov or 'weighted routing'} (applies to its runs)")]
+
+    async def cmd_autopilot(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
+        """/autopilot <project> [on|off|status] — turning it on needs remote execution."""
+        from projectos.config import dump_yaml
+        from projectos.services import autopilot_service as ap
+        from projectos.storage.markdown import atomic_write
+
+        if not args:
+            return [Reply("Usage: /autopilot <project> [on|off|status]")]
+        project, action = args[0], (args[1].lower() if len(args) > 1 else "status")
+        proj = self.app.project(project)
+        if action in ("on", "off"):
+            if action == "on":
+                self._require_exec(project)
+            cfg = proj.config.model_copy(deep=True)
+            cfg.autopilot.enabled = action == "on"
+            atomic_write(proj.root / ".projectos" / "config.yaml", dump_yaml(cfg))
+            self.app.store.audit(
+                actor=f"tg:{ident.user_id}",
+                channel="telegram",
+                action="autopilot.configure",
+                target=project,
+                allowed=True,
+                detail={"enabled": action == "on"},
+            )
+            self.app.reload()
+        elif action != "status":
+            return [Reply("Usage: /autopilot <project> [on|off|status]")]
+        st = ap.status(self.app, project)
+        lines = [
+            f"🤖 {project}: autopilot {'ON' if st['enabled'] else 'off'} · "
+            f"{st['started_today']}/{st['max_runs_per_day']} today",
+            "next: " + (", ".join(st["next"][:5]) or "—"),
+        ]
+        lines += [f"• {t}: {why}" for t, why in sorted(st["skipped"].items())[:10]]
+        return [Reply("\n".join(lines))]
 
     async def cmd_cancelrevise(self, ident: Identity, args: list[str], uid: int) -> list[Reply]:
         self.app.store.kv_set(self._revise_key(ident), "")

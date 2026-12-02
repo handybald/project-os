@@ -1064,6 +1064,14 @@ class Orchestrator:
                     + "; ".join(extra[:5])
                     + (" …" if len(extra) > 5 else "")
                 )
+        qa = next(
+            (r for r in reversed(list(cp.last_results.values())) if r.get("role") == "qa"),
+            None,
+        )
+        if qa and qa.get("details"):
+            m = re.search(r"(?is)manual test steps\W*\n(.+?)(?:\n#+ |\Z)", str(qa["details"]))
+            if m:
+                lines.append("QA manual test steps:\n" + m.group(1).strip()[:1500])
         lines.append(f'Request corrections: pos revise {run["id"]} "<what to change>"')
         return self.decisions.create(
             project=proj.id,

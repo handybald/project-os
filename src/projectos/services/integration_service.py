@@ -229,6 +229,12 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
         raise ConflictError(
             f"merging {branch} into {target} would conflict: " + ", ".join(conflicts[:10])
         )
+    gate_note = ""
+    if proj.config.quality.merge_gate:
+        from projectos.services import merge_gate
+
+        results = merge_gate.run(app, proj, run_id, branch, target)
+        gate_note = f"; merge gate passed ({len(results)} checks on the merge result)"
     msg = (
         f"Merge {branch} ({run.get('task_id') or run_id})\n\n"
         f"Approved by {actor}; Project OS run {run_id}."
@@ -254,7 +260,7 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
     note = (
         f"; left your uncommitted edits untouched: {', '.join(sorted(dirty)[:5])}" if dirty else ""
     )
-    return f"merged {branch} into {target} ({sha[:10]}); not pushed{note}"
+    return f"merged {branch} into {target} ({sha[:10]}); not pushed{gate_note}{note}"
 
 
 def reject(

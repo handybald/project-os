@@ -1,0 +1,64 @@
+schema_version: 1
+name: tested
+version: 1
+description: "Fast profile plus an independent QA acceptance test: Manager plans, Developer implements, Project OS verifies, QA tests every acceptance criterion against the diff and evidence (and lists manual test steps), Manager evaluates, human approves."
+initial_state: plan
+creates_task: true
+requires_worktree: true
+local_commits: true
+states:
+  plan:
+    type: agent
+    role: manager
+    prompt: manager_plan
+    access: read
+    task_status: in_progress
+    transitions: {success: implementation, decision_required: decision_gate, failure: blocked, blocked: blocked}
+  decision_gate:
+    type: human_gate
+    gate: decision
+    transitions: {resolved: $return, rejected: blocked}
+  implementation:
+    type: agent
+    role: developer
+    access: write
+    repair_target: true
+    task_status: in_progress
+    transitions: {success: verification, decision_required: decision_gate, failure: evaluation, blocked: evaluation}
+  verification:
+    type: deterministic
+    commands_from: [lint, typecheck, test]
+    transitions: {success: acceptance, skipped: acceptance, failure: evaluation}
+  acceptance:
+    type: agent
+    role: qa
+    prompt: qa
+    access: read
+    review: true
+    task_status: in_review
+    transitions: {review_approved: evaluation, review_rejected: implementation, decision_required: decision_gate, failure: evaluation, blocked: blocked}
+  evaluation:
+    type: agent
+    role: manager
+    prompt: manager_evaluate
+    access: read
+    review: true
+    task_status: in_review
+    transitions: {review_approved: integration, review_rejected: implementation, decision_required: decision_gate, failure: blocked, blocked: blocked}
+  integration:
+    type: action
+    action: prepare_integration
+    transitions: {success: awaiting_approval, failure: blocked}
+  awaiting_approval:
+    type: human_gate
+    gate: approval
+    description: Integration approval. The task is already done (implemented and verified).
+    transitions: {approved: completed, rejected: rejected}
+  completed: {type: terminal, result: completed}
+  blocked: {type: terminal, result: blocked}
+  rejected: {type: terminal, result: cancelled, description: Integration rejected by a human.}
+limits:
+  max_agent_calls: 14
+  max_repair_iterations: 2
+  max_review_iterations: 2
+  max_duration_minutes: 90
