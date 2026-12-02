@@ -200,10 +200,26 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
     untracked = set(git.git(root, "ls-files", "--others", "--exclude-standard").split())
     overlap = sorted((dirty | untracked) & branch_files)
     if overlap:
+        # Say exactly what the local change is, so keeping it is one obvious command.
+        modes = {e["path"]: e for e in git.uncommitted_changes(root)}
+        described = []
+        for f in overlap[:8]:
+            e = modes.get(f, {})
+            if e.get("mode_only"):
+                described.append(f"{f} (only the executable bit; content unchanged)")
+            elif f in untracked:
+                described.append(f"{f} (untracked)")
+            else:
+                described.append(f)
+        files = " ".join(overlap[:8])
+        tracked = " ".join(f for f in overlap[:8] if f not in untracked)
         raise ConflictError(
             "uncommitted local changes in files this merge would change: "
-            + ", ".join(overlap[:8])
-            + "; commit or stash them yourself first"
+            + ", ".join(described)
+            + ". Project OS never commits, stashes or discards your edits. Keep them: "
+            f'`git -C {root} add {files} && git -C {root} commit -m "…"`, then '
+            f"`pos merge {run_id}` (your change stays, the run's change merges on top); or "
+            + (f"drop them: `git -C {root} checkout -- {tracked}`" if tracked else "remove them")
         )
     if git.is_ancestor(root, branch, target):
         _mark(app, proj, run, "merged")

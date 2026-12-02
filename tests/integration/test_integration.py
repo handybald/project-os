@@ -85,6 +85,25 @@ def test_merge_refuses_overlapping_local_changes_wrong_branch_and_conflicts(ctx:
     assert git(ctx.repo, "status", "--porcelain", "--untracked-files=no").strip() == ""
 
 
+def test_mode_only_local_change_is_named_and_commit_then_merge_keeps_it(ctx: Ctx) -> None:
+    import os
+    import stat
+
+    rid = finished_run(ctx, {"app.py": "print('agent change')\n"})
+    app_py = ctx.repo / "app.py"
+    os.chmod(app_py, 0o755)  # the user made the script executable; content untouched
+    with pytest.raises(ConflictError) as exc:
+        integ.merge(ctx.app, rid, actor="t")
+    msg = str(exc.value)
+    assert "app.py (only the executable bit; content unchanged)" in msg
+    assert f"pos merge {rid}" in msg and "commit -m" in msg
+    # Following the advice: commit the bit, then merge; both changes survive.
+    git(ctx.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qam", "exec bit")
+    assert "merged" in integ.merge(ctx.app, rid, actor="t")
+    assert app_py.read_text() == "print('agent change')\n"
+    assert app_py.stat().st_mode & stat.S_IXUSR
+
+
 def test_merge_keeps_unrelated_local_edits(ctx: Ctx) -> None:
     rid = finished_run(ctx)
     (ctx.repo / "README.md").write_text("user is editing\n")  # unrelated tracked file
