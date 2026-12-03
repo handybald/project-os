@@ -234,7 +234,11 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
         from projectos.services import merge_gate
 
         results = merge_gate.run(app, proj, run_id, branch, target)
-        gate_note = f"; merge gate passed ({len(results)} checks on the merge result)"
+        gate_note = (
+            "; merge gate skipped (documentation-only change)"
+            if results and "documentation-only" in results[0]["command"]
+            else f"; merge gate passed ({len(results)} checks on the merge result)"
+        )
     msg = (
         f"Merge {branch} ({run.get('task_id') or run_id})\n\n"
         f"Approved by {actor}; Project OS run {run_id}."

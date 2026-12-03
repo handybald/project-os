@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fnmatch
 import shutil
 import time
 from pathlib import Path
@@ -120,6 +121,33 @@ def run(
 ) -> list[dict[str, Any]]:
     """Run the gate; raise ConflictError (nothing merged) unless every step passes."""
     root = proj.root
+    v = proj.config.verification
+    files = [
+        f for f in git.git(root, "diff", "--name-only", f"{target}...{branch}").split("\n") if f
+    ]
+    if (
+        v.skip_for_docs_only
+        and files
+        and not proj.config.quality.merge_commands
+        and all(any(fnmatch.fnmatch(f, pat) for pat in v.docs_patterns) for f in files)
+    ):
+        # Same rule as run verification: documentation-only changes run no code checks.
+        app.store.audit(
+            actor="engine",
+            channel="engine",
+            action="merge.gate",
+            target=run_id,
+            allowed=True,
+            detail={"skipped": "documentation-only", "files": files[:20]},
+        )
+        return [{"label": "gate", "command": "(skipped: documentation-only)", "exit_code": 0}]
+    if not (v.all_commands() or v.components or proj.config.quality.merge_commands):
+        raise ConflictError(
+            f"merge gate is on for {proj.id} but it has no checks to run. Either add them, "
+            f'e.g. `pos configure {proj.id} --test-cmd \'["python3","-m","pytest","-q"]\'` '
+            f"(or `pos components add {proj.id} NAME --path DIR --test '[…]'`), or turn the "
+            f"gate off: `pos configure {proj.id} --no-merge-gate`. Nothing was merged."
+        )
     tmp = app.paths.worktrees_dir / proj.id / f"merge-gate-{run_id}-{int(time.time())}"
     log_dir = app.paths.runs_dir / run_id / "merge-gate"
     log_dir.mkdir(parents=True, exist_ok=True)

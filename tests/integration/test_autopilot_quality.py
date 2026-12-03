@@ -189,3 +189,19 @@ def test_failing_merge_gate_merges_nothing(ctx: Ctx) -> None:
     # Fixed gate → the same approved run merges.
     configure(ctx, quality={"merge_commands": [["python3", "-c", "print('ok')"]]})
     assert "merged" in integ.merge(ctx.app, rid, actor="owner")
+
+
+def test_merge_gate_skips_docs_only_and_explains_missing_checks(ctx: Ctx) -> None:
+    ctx.scenario(
+        {"implementation": [{"status": "success", "write_files": {"README.md": "# better docs\n"}}]}
+    )
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Docs")
+    assert asyncio.run(orch.execute(rid)) == RunStatus.AWAITING_APPROVAL
+    configure(ctx, quality={"merge_gate": True})
+    assert "merge gate skipped (documentation-only change)" in integ.merge(
+        ctx.app, rid, actor="owner"
+    )
+    code = approved_run(ctx)
+    with pytest.raises(ConflictError, match=r"no checks to run.*--no-merge-gate"):
+        integ.merge(ctx.app, code, actor="owner")
