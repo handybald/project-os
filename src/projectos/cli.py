@@ -1302,7 +1302,13 @@ def decide(
 
 @app.command()
 def approve(decision_id: str, note: str | None = typer.Option(None, "--note")) -> None:
-    """Approve a decision/integration without merging (`pos merge RUN` merges later)."""
+    """Approve a decision/integration without merging (`pos merge RUN` merges later).
+    Accepts the DEC id or the run id (its pending integration approval)."""
+    if decision_id.upper().startswith("RUN-"):
+        cp = get_app().store.run_checkpoint(decision_id.upper())
+        if not cp.pending_decision_id:
+            fail(f"{decision_id.upper()} has no pending approval")
+        decision_id = str(cp.pending_decision_id).split(",")[0]
     decide(decision_id, option="approve", note=note, no_continue=False)
 
 

@@ -258,3 +258,21 @@ def test_worsened_preexisting_failure_is_a_regression(ctx: Ctx) -> None:
     entry = next(v for v in cp.verification if str(v.get("command", "")).startswith(sys.executable))
     assert "preexisting" not in entry
     assert not any(t["outcome"] == "review_approved" for t in ctx.app.store.transitions(rid))
+
+
+def test_untouched_init_placeholder_is_replaced_but_edited_file_blocks(ctx: Ctx) -> None:
+    rel = ".projectos/management/Knowledge/Architecture.md"
+    # As in a repo whose .projectos/ was never committed: the placeholder exists untracked.
+    if git(ctx.repo, "ls-files", rel).strip():
+        git(ctx.repo, "rm", "-q", "--cached", rel)
+        git(ctx.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "untrack")
+    placeholder = (ctx.repo / rel).read_text()
+    rid = finished_run(ctx, {rel: placeholder + "\n## Verified\n- documented\n"})
+    (ctx.repo / rel).write_text(placeholder + "my own note\n")  # edited by the user
+    with pytest.raises(ConflictError, match="uncommitted local changes"):
+        integ.merge(ctx.app, rid, actor="t")
+    (ctx.repo / rel).write_text(placeholder)  # untouched, exactly as `pos init` wrote it
+    msg = integ.merge(ctx.app, rid, actor="t")
+    assert "replaced untouched Project OS placeholder" in msg
+    assert "## Verified" in (ctx.repo / rel).read_text()
+    assert (ctx.app.paths.runs_dir / rid / "replaced-placeholders" / rel).read_text() == placeholder

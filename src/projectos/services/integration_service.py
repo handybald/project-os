@@ -199,6 +199,10 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
     branch_files = set(git.git(root, "diff", "--name-only", f"{target}...{branch}").split())
     untracked = set(git.git(root, "ls-files", "--others", "--exclude-standard").split())
     overlap = sorted((dirty | untracked) & branch_files)
+    # Untracked files exactly as `pos init` created them (manifest hash) are Project OS
+    # placeholders, not user edits: the run's version may replace them (a copy is kept).
+    placeholders = _untouched_placeholders(root, [f for f in overlap if f in untracked])
+    overlap = [f for f in overlap if f not in placeholders]
     if overlap:
         # Say exactly what the local change is, so keeping it is one obvious command.
         modes = {e["path"]: e for e in git.uncommitted_changes(root)}
@@ -243,12 +247,25 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
         f"Merge {branch} ({run.get('task_id') or run_id})\n\n"
         f"Approved by {actor}; Project OS run {run_id}."
     )
+    backup = app.paths.runs_dir / run_id / "replaced-placeholders"
+    for f in placeholders:
+        dest = backup / f
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        (root / f).replace(dest)
     try:
         git.git(root, "merge", "--no-ff", "--no-edit", "-m", msg, branch, timeout=300)
     except GitError as exc:
         with contextlib.suppress(GitError):
             git.git(root, "merge", "--abort")
+        for f in placeholders:  # put the placeholders back exactly as they were
+            with contextlib.suppress(OSError):
+                (backup / f).replace(root / f)
         raise ConflictError(f"merge failed and was aborted: {exc}") from exc
+    if placeholders:
+        gate_note += (
+            f"; replaced untouched Project OS placeholder(s) {', '.join(placeholders)} "
+            f"(copies in {backup})"
+        )
     sha = git.head(root)
     app.store.audit(
         actor=actor,
@@ -452,3 +469,22 @@ def management_checkpoint(app: App, proj: ProjectHandle, message: str) -> str | 
         detail={"sha": sha, "paths": [mgmt]},
     )
     return sha
+
+
+def _untouched_placeholders(root: Path, files: list[str]) -> list[str]:
+    from projectos.services import templating
+
+    recorded = templating.load_manifest(root).get("files", {}) or {}
+    out = []
+    for f in files:
+        entry = recorded.get(f)
+        p = root / f
+        if not entry or not p.is_file() or p.is_symlink():
+            continue
+        try:
+            same = templating.sha256(p.read_text(encoding="utf-8")) == entry.get("sha256")
+        except (OSError, UnicodeDecodeError):
+            same = False
+        if same:
+            out.append(f)
+    return out
