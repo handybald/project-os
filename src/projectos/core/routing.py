@@ -98,6 +98,21 @@ class ProviderRouter:
             json.dumps({"until": iso(now()), "message": "cleared", "at": iso(now())}),
         )
 
+    def _why_not(self, p: str, required: set[str], access: str, exclude: set[str]) -> str:
+        """Why one provider cannot take a step (capability vs. temporary unavailability)."""
+        reasons = []
+        lacking = capabilities.missing(self.store, p, access, required)
+        if lacking:
+            reasons.append(f"lacks {', '.join(sorted(lacking))}")
+        if not installed(p):
+            reasons.append("not installed")
+        lim = self.limit(p)
+        if lim:
+            reasons.append(f"rate-limited until {lim.get('until', '?')[:16].replace('T', ' ')} UTC")
+        if p in exclude:
+            reasons.append("already failed in this step")
+        return f"{p}: {', '.join(reasons) or 'unavailable'}"
+
     def usable(self, provider: str) -> bool:
         return installed(provider) and self.limit(provider) is None
 
@@ -147,9 +162,9 @@ class ProviderRouter:
         if required and (set(required) - capabilities.BASE_READ - capabilities.BASE_WRITE):
             names = sorted({*assignment.pool(), *assignment.fallbacks()})
             raise NoCapableProvider(
-                f"{role}: no authorized provider ({', '.join(names)}) is available with "
-                f"{', '.join(sorted(required))} in {access} mode"
-                + (f" (already tried: {', '.join(sorted(exclude))})" if exclude else "")
+                f"{role}: no authorized provider is available with "
+                f"{', '.join(sorted(required))} in {access} mode — "
+                + "; ".join(self._why_not(p, required, access, exclude) for p in names)
             )
         # Nothing usable: return the primary so the caller gets a clear limit/unsupported error.
         return (
