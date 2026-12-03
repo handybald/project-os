@@ -205,3 +205,59 @@ def test_merge_gate_skips_docs_only_and_explains_missing_checks(ctx: Ctx) -> Non
     code = approved_run(ctx)
     with pytest.raises(ConflictError, match=r"no checks to run.*--no-merge-gate"):
         integ.merge(ctx.app, code, actor="owner")
+
+
+def test_each_reviewer_has_its_own_budget_and_resume_restarts_limits(ctx: Ctx) -> None:
+    ctx.configure(test_commands=[["python3", "-c", "import a; assert a.x >= 0"]])
+    ctx.scenario(
+        {
+            "implementation": [
+                {"status": "success", "write_files": {"a.py": f"x = {i}\n"}} for i in range(6)
+            ],
+            "evaluation": [
+                {"status": "review_rejected", "summary": "eval 1", "details": "fix 1"},
+                {"status": "review_rejected", "summary": "eval 2", "details": "fix 2"},
+                {"status": "review_approved", "summary": "ok"},
+                {"status": "review_approved", "summary": "ok"},
+            ],
+            "acceptance": [
+                {"status": "review_approved", "summary": "qa ok"},
+                {"status": "review_approved", "summary": "qa ok"},
+                {
+                    "status": "review_rejected",
+                    "summary": "qa 1",
+                    "details": "Alerts fire from placeholder prices.",
+                },
+                {"status": "review_approved", "summary": "qa ok"},
+            ],
+        }
+    )
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "tested", objective="Alerts")
+    # Two evaluation rejections + one QA rejection: within the per-reviewer budgets.
+    assert asyncio.run(orch.execute(rid)) == RunStatus.AWAITING_APPROVAL
+    cp = ctx.app.store.run_checkpoint(rid)
+    assert cp.state_reviews == {"evaluation": 2, "acceptance": 1}
+    prompts = sorted(orch.run_dir(rid).glob("*-implementation.prompt.md"))
+    assert "Alerts fire from placeholder prices." in prompts[-1].read_text()  # QA's, not eval's
+
+
+def test_human_resume_restarts_loop_limits(ctx: Ctx) -> None:
+    ctx.configure(test_commands=[["python3", "-c", "import a"]])
+    ctx.scenario(
+        {
+            "implementation": [{"status": "success", "write_files": {"a.py": "x = 1\n"}}] * 6,
+            "acceptance": [{"status": "review_rejected", "summary": "qa", "details": "still wrong"}]
+            * 3
+            + [{"status": "review_approved", "summary": "ok"}],
+        }
+    )
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "tested", objective="Thing")
+    assert asyncio.run(orch.execute(rid)) == RunStatus.BLOCKED
+    assert "review limit (2) exhausted at acceptance" in ctx.app.store.get_run(rid)["error"]
+    orch.resume_from(rid, "implementation", actor="owner")
+    cp = ctx.app.store.run_checkpoint(rid)
+    assert (cp.repair_iterations, cp.review_iterations, cp.state_reviews) == (0, 0, {})
+    assert cp.calls_base == cp.agent_calls
+    assert asyncio.run(orch.execute(rid)) == RunStatus.AWAITING_APPROVAL

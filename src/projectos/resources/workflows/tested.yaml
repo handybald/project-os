@@ -59,6 +59,6 @@ states:
   rejected: {type: terminal, result: cancelled, description: Integration rejected by a human.}
 limits:
   max_agent_calls: 14
-  max_repair_iterations: 2
-  max_review_iterations: 2
+  max_repair_iterations: 3  # two reviewers can each send work back
+  max_review_iterations: 2  # per reviewer (evaluation, acceptance)
   max_duration_minutes: 90

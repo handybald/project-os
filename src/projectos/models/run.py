@@ -78,3 +78,8 @@ class Checkpoint(BaseModel):
     # Commit-ish this run is based on instead of the project's base branch (human choice,
     # e.g. a decision to build on an unmerged feature branch), and its name as given.
     base_ref: str | None = None
+    # Rejections per review state (each reviewer has its own budget), and the agent-call
+    # count when a human last resumed the run (limits restart from there).
+    state_reviews: dict[str, int] = Field(default_factory=dict)
+    calls_base: int = 0
+    last_rejection: str | None = None  # review state whose rejection the Developer must address

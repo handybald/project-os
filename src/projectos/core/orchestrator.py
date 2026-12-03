@@ -502,6 +502,9 @@ class Orchestrator:
             self._emit("run.resumed", self.store.get_run(run_id), f"{run_id} resumed at {state}")
             return f"queued at {state}: permission request for protected paths (work kept)"
         cp.state, cp.in_flight, cp.block_reason, cp.pending_decision_id = state, None, None, None
+        # A human's explicit go-ahead restarts the loop limits (work and history are kept).
+        cp.repair_iterations, cp.review_iterations, cp.state_reviews = 0, 0, {}
+        cp.calls_base = cp.agent_calls
         self.store.add_transition(run_id, stopped, "resumed_by_human", state)
         self.store.update_run(
             run_id, status=RunStatus.QUEUED, checkpoint=cp, error="", expected_status=[status]
@@ -867,7 +870,7 @@ class Orchestrator:
             started = time.monotonic()
             try:
                 if sdef.type == "agent":
-                    if cp.agent_calls >= max_calls:
+                    if cp.agent_calls - cp.calls_base >= max_calls:
                         return self._block(
                             run_id, cp, wf, f"agent call limit ({max_calls}) exhausted"
                         )
@@ -910,9 +913,18 @@ class Orchestrator:
                 note = "engine override: approval refused because verification failed"
             if sdef.review and outcome == "review_rejected":
                 cp.review_iterations += 1
+                cp.state_reviews[state_name] = cp.state_reviews.get(state_name, 0) + 1
+                cp.last_rejection = state_name
                 self._emit("review.rejected", run, note)
-                if cp.review_iterations > max_reviews:
-                    return self._block(run_id, cp, wf, f"review limit ({max_reviews}) exhausted")
+                if cp.state_reviews[state_name] > max_reviews:
+                    return self._block(
+                        run_id,
+                        cp,
+                        wf,
+                        f"review limit ({max_reviews}) exhausted at {state_name}; continue with "
+                        f"`pos resume {run_id} --from implementation` (fresh limits, the "
+                        f"reviewer's findings go to the Developer)",
+                    )
             elif sdef.review and outcome == "review_approved":
                 self._emit("review.approved", run, note)
             target = sdef.transitions.get(outcome)
@@ -1958,14 +1970,17 @@ class Orchestrator:
                 for v in latest
                 if v.get("exit_code") not in (0, None) and not v.get("preexisting")
             ]
-            review = next(
-                (
-                    v
-                    for k, v in reversed(cp.last_results.items())
-                    if v.get("status") == "review_rejected"
-                ),
-                None,
-            )
+            # The most recent rejection (dict order is first-insertion, not recency).
+            review = cp.last_results.get(cp.last_rejection or "")
+            if not review or review.get("status") != "review_rejected":
+                review = next(
+                    (
+                        v
+                        for k, v in reversed(cp.last_results.items())
+                        if v.get("status") == "review_rejected"
+                    ),
+                    None,
+                )
             extra["review_findings"] = review.get("findings", []) if review else []
             extra["corrective_instructions"] = review.get("details", "") if review else ""
             prev = next(
