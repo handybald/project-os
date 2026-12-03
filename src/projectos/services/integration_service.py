@@ -97,6 +97,16 @@ def changes(app: App, run_id: str) -> Changes:
             ch.modified_since_verification = git.tree_fingerprint(wt) != info[
                 "fingerprint"
             ] or git.head(wt) != info.get("head")
+    elif cp.branch and cp.base_commit and git.branch_exists(proj.root, cp.branch):
+        # Worktree removed (e.g. `pos cleanup`): the committed branch is the change.
+        rng = f"{cp.base_commit}..{cp.branch}"
+        ch.files = sorted(
+            f for f in git.git(proj.root, "diff", "--name-only", rng, check=False).split("\n") if f
+        )
+        ch.stat = git.git(proj.root, "diff", "--stat", rng, check=False).strip()
+        ch.commits = [
+            c for c in git.git(proj.root, "log", "--oneline", rng, check=False).split("\n") if c
+        ]
     if cp.branch and git.branch_exists(proj.root, cp.branch):
         ch.merged = git.is_ancestor(proj.root, cp.branch, target) and bool(ch.commits)
     return ch
@@ -113,7 +123,7 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
     """Merge the run branch into its target branch after all safety checks."""
     run, cp, proj = _run(app, run_id)
     orch = Orchestrator(app)
-    if not cp.branch or not cp.worktree or not cp.base_commit:
+    if not cp.branch or not cp.base_commit:
         raise ValidationError(f"{run_id} has no run branch to merge")
     if cp.superseded_by:
         raise ConflictError(
@@ -144,15 +154,28 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
             f"{run_id} is {status.value} (integration: "
             f"{task.meta.integration if task else 'n/a'}); only approved runs can be merged"
         )
-    if not cp.branch or not cp.worktree:
+    if not cp.branch:
         raise ValidationError(f"{run_id} has no run branch to merge")
     branch = cp.branch
-    wt = Path(cp.worktree)
     info = cp.last_results.get("__integration__", {})
     if not info.get("fingerprint"):
         raise ValidationError(f"{run_id} has no verified snapshot; re-run the task")
-    tree = git.tree_fingerprint(wt)
-    if tree != info["fingerprint"] or git.head(wt) != info.get("head"):
+    wt = Path(cp.worktree) if cp.worktree else Path("/nonexistent")
+    if not wt.exists():
+        # Worktree removed: merge only the exact verified commit and tree on the branch.
+        if not git.branch_exists(proj.root, branch):
+            raise ValidationError(f"{run_id}: branch {branch} no longer exists")
+        tip = git.rev(proj.root, branch)
+        tip_tree = git.git(proj.root, "rev-parse", f"{branch}^{{tree}}").strip()
+        if tip != info.get("head") or tip_tree != info["fingerprint"]:
+            raise ConflictError(
+                f"{run_id}: {branch} is not the commit Project OS verified (worktree already "
+                f'removed). Nothing was merged; `pos revise {run_id} "…"` re-verifies it'
+            )
+        tree = tip_tree
+    else:
+        tree = git.tree_fingerprint(wt)
+    if wt.exists() and (tree != info["fingerprint"] or git.head(wt) != info.get("head")):
         names = git.git(wt, "diff", "--name-status", info["fingerprint"], tree, check=False).split(
             "\n"
         )
@@ -167,7 +190,7 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
             f"stay out of the merge"
         )
     # Commit verified-but-uncommitted changes (merge authorization covers the run branch).
-    if not git.is_clean(wt):
+    if wt.exists() and not git.is_clean(wt):
         sha = git.commit_all(
             wt,
             f"{run.get('task_id') or run_id}: {run['objective'][:60]}"
@@ -397,9 +420,12 @@ def cleanup(
     app: App, *, apply: bool, include_uncommitted: bool = False, delete_merged_branches: bool = True
 ) -> list[str]:
     actions: list[str] = []
+    seen: set[str] = set()
     for w in worktrees(app):
-        if not w.exists:
+        # A revision run reuses its original run's worktree: handle each path once.
+        if not w.exists or w.path in seen:
             continue
+        seen.add(w.path)
         allowed = w.removable or (
             include_uncommitted
             and RunStatus(w.run_status) in TERMINAL_RUN_STATUSES

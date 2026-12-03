@@ -276,3 +276,33 @@ def test_untouched_init_placeholder_is_replaced_but_edited_file_blocks(ctx: Ctx)
     assert "replaced untouched Project OS placeholder" in msg
     assert "## Verified" in (ctx.repo / rel).read_text()
     assert (ctx.app.paths.runs_dir / rid / "replaced-placeholders" / rel).read_text() == placeholder
+
+
+def test_approved_run_merges_after_its_worktree_was_cleaned_up(ctx: Ctx) -> None:
+    rid = finished_run(ctx)
+    orch = Orchestrator(ctx.app)
+    d = next(x for x in orch.decisions.pending() if x.run_id == rid)
+    orch.resolve_decision(d.id, "approve", actor="t")  # e.g. a refused remote merge
+    asyncio.run(orch.execute(rid))
+    cp = ctx.app.store.run_checkpoint(rid)
+    git(ctx.repo, "worktree", "remove", "--force", str(cp.worktree))
+    ch = integ.changes(ctx.app, rid)
+    assert ch.files == ["greet.py"] and not ch.merged  # still listed from the branch
+    assert "merged" in integ.merge(ctx.app, rid, actor="t")
+    assert (ctx.repo / "greet.py").read_text() == GOOD
+
+
+def test_branch_changed_after_cleanup_is_not_merged(ctx: Ctx) -> None:
+    rid = finished_run(ctx)
+    orch = Orchestrator(ctx.app)
+    d = next(x for x in orch.decisions.pending() if x.run_id == rid)
+    orch.resolve_decision(d.id, "approve", actor="t")
+    asyncio.run(orch.execute(rid))
+    cp = ctx.app.store.run_checkpoint(rid)
+    wt = Path(str(cp.worktree))
+    (wt / "extra.py").write_text("x = 1\n")
+    git(wt, "add", "extra.py")
+    git(wt, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "unverified")
+    git(ctx.repo, "worktree", "remove", "--force", str(wt))
+    with pytest.raises(ConflictError, match="not the commit Project OS verified"):
+        integ.merge(ctx.app, rid, actor="t")
