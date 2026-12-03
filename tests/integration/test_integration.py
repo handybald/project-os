@@ -10,7 +10,7 @@ import pytest
 
 from projectos.core.orchestrator import Orchestrator
 from projectos.core.task_manager import TaskManager
-from projectos.exceptions import ConflictError
+from projectos.exceptions import ConflictError, ValidationError
 from projectos.models.run import RunStatus
 from projectos.models.task import TaskStatus
 from projectos.services import integration_service as integ
@@ -148,6 +148,40 @@ def test_secret_in_change_blocks_commit(ctx: Ctx) -> None:
     assert asyncio.run(orch.execute(rid)) == RunStatus.BLOCKED
     err = ctx.app.store.get_run(rid)["error"]
     assert "possible secret" in err and "sk-abc" not in err
+
+
+def test_fixture_password_is_listed_and_can_be_accepted_for_those_lines_only(ctx: Ctx) -> None:
+    fixture = "def test_login():\n    sign_in(password='ExistingPass123!')\n"
+    ctx.scenario({"implementation": [{"status": "success", "write_files": {"t.py": fixture}}]})
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Login test")
+    assert asyncio.run(orch.execute(rid)) == RunStatus.BLOCKED
+    err = ctx.app.store.get_run(rid)["error"]
+    assert "t.py:2" in err and "ExistingPass" not in err and "--accept-secrets" in err
+    with pytest.raises(ValidationError, match="resume from one of"):
+        orch.resume_from(rid, "nowhere", accept_secrets=True)
+    orch.resume_from(rid, "integration", actor="owner", accept_secrets=True)
+    assert asyncio.run(orch.execute(rid)) == RunStatus.AWAITING_APPROVAL
+    assert any(a["action"] == "secret_scan.accepted" for a in ctx.app.store.audit_log())
+
+
+def test_secret_acceptance_does_not_cover_a_new_matching_line(ctx: Ctx) -> None:
+    ctx.scenario(
+        {
+            "implementation": [
+                {"status": "success", "write_files": {"t.py": "password = 'FixturePass1234'\n"}}
+            ]
+        }
+    )
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Fixture")
+    assert asyncio.run(orch.execute(rid)) == RunStatus.BLOCKED
+    cp = ctx.app.store.run_checkpoint(rid)
+    wt = Path(str(cp.worktree))
+    orch.resume_from(rid, "integration", actor="owner", accept_secrets=True)
+    (wt / "t.py").write_text("password = 'FixturePass1234'\napi_key = 'ReallyLiveKey9876'\n")
+    assert asyncio.run(orch.execute(rid)) == RunStatus.BLOCKED
+    assert "t.py:2" in ctx.app.store.get_run(rid)["error"]
 
 
 def test_removing_key_handling_is_not_a_secret_leak(ctx: Ctx) -> None:

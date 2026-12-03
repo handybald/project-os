@@ -1182,6 +1182,12 @@ def resume(
         "--base",
         help="Re-cut the run's branch from this branch/commit first (only before any work).",
     ),
+    accept_secrets: bool = typer.Option(
+        False,
+        "--accept-secrets",
+        help="With --from: confirm the lines the secret scan flagged are not secrets "
+        "(e.g. test fixtures). Bound to those exact lines.",
+    ),
 ) -> None:
     """Resume a paused/interrupted run, or continue a blocked run with --from STATE."""
     a = get_app()
@@ -1195,7 +1201,10 @@ def resume(
         ov.set_for_run(a, run_id, ov.parse(provider), actor=_actor(), channel="cli")
         console.print(f"{run_id}: providers for this run: {', '.join(provider)}")
     if from_state:
-        console.print(f"{run_id}: {orch.resume_from(run_id, from_state, actor=_actor())}")
+        msg = orch.resume_from(run_id, from_state, actor=_actor(), accept_secrets=accept_secrets)
+        console.print(f"{run_id}: {msg}")
+    elif accept_secrets:
+        raise typer.BadParameter("--accept-secrets needs --from (e.g. --from integration)")
     elif a.store.get_run(run_id)["status"] != RunStatus.QUEUED.value:
         orch.request_resume(run_id)
     mode, _ = run_service.dispatch(a, run_id, detach=detach, orch=orch)

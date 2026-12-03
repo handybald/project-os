@@ -68,7 +68,12 @@ from projectos.models.result import AgentResult, ResultStatus, result_json_schem
 from projectos.models.run import TERMINAL_RUN_STATUSES, Checkpoint, RunStatus
 from projectos.models.task import Task, TaskStatus
 from projectos.models.workflow import RETURN, StateDef, WorkflowDef
-from projectos.security import find_secrets, redact, safe_join
+from projectos.security import (
+    diff_secret_findings,
+    findings_fingerprint,
+    redact,
+    safe_join,
+)
 from projectos.services.workspace_service import App, ProjectHandle
 from projectos.storage.markdown import atomic_write
 
@@ -458,7 +463,9 @@ class Orchestrator:
         )
         return result
 
-    def resume_from(self, run_id: str, state: str, actor: str = "cli") -> str:
+    def resume_from(
+        self, run_id: str, state: str, actor: str = "cli", *, accept_secrets: bool = False
+    ) -> str:
         """Explicitly continue a blocked/failed run at the state where it stopped or one of
         that state's direct successors. Keeps the worktree and all previous results."""
         run = self.store.get_run(run_id)
@@ -501,6 +508,8 @@ class Orchestrator:
                 self._set_task(proj, run["task_id"], TaskStatus.IN_PROGRESS, force=True)
             self._emit("run.resumed", self.store.get_run(run_id), f"{run_id} resumed at {state}")
             return f"queued at {state}: permission request for protected paths (work kept)"
+        if accept_secrets:
+            cp.accepted_secrets = self._accept_secret_findings(run_id, cp, actor)
         cp.state, cp.in_flight, cp.block_reason, cp.pending_decision_id = state, None, None, None
         # A human's explicit go-ahead restarts the loop limits (work and history are kept).
         cp.repair_iterations, cp.review_iterations, cp.state_reviews = 0, 0, {}
@@ -1791,6 +1800,26 @@ class Orchestrator:
                 return str(stored["status"]), str(stored.get("summary", ""))
         return None
 
+    def _accept_secret_findings(self, run_id: str, cp: Checkpoint, actor: str) -> str:
+        """A human confirms the current secret-scan hits are not secrets. The acceptance is
+        bound to those exact added lines: any other or changed matching line blocks again."""
+        if not (cp.worktree and cp.base_commit):
+            raise ValidationError(f"{run_id} has no worktree to scan")
+        findings = diff_secret_findings(
+            git.diff(Path(cp.worktree), cp.base_commit, max_bytes=2_000_000)
+        )
+        if not findings:
+            raise ValidationError(f"{run_id}: the secret scan finds nothing to accept")
+        self.store.audit(
+            actor=actor,
+            channel=actor,
+            action="secret_scan.accept",
+            target=run_id,
+            allowed=True,
+            detail={"lines": [f"{f['path']}:{f['line']}" for f in findings][:50]},
+        )
+        return findings_fingerprint(findings)
+
     def reopen_permission_gate(self, run_id: str) -> bool:
         """For a run blocked (before permission gates existed) because an agent changed a
         protected path: when every such change is authorizable, turn the block into a
@@ -2712,16 +2741,27 @@ class Orchestrator:
                 diff_text = git.diff(wt, cp.base_commit, max_bytes=2_000_000)
                 # Only content being added can leak through a commit; removing a line that
                 # mentions a key (e.g. deleting client-side key handling) is not a leak.
-                added = "\n".join(
-                    ln[1:]
-                    for ln in diff_text.splitlines()
-                    if ln.startswith("+") and not ln.startswith("+++")
-                )
-                hits = find_secrets(added)
-                if hits:
+                findings = diff_secret_findings(diff_text)
+                if findings and findings_fingerprint(findings) == cp.accepted_secrets:
+                    self.store.audit(
+                        actor="engine",
+                        channel="engine",
+                        action="secret_scan.accepted",
+                        target=run["id"],
+                        allowed=True,
+                        detail={"lines": [f"{f['path']}:{f['line']}" for f in findings][:50]},
+                    )
+                elif findings:
+                    shown = "\n".join(
+                        f"  {f['path']}:{f['line']}  ({f['pattern']})" for f in findings[:15]
+                    )
+                    more = f"\n  … and {len(findings) - 15} more" if len(findings) > 15 else ""
                     return "__blocked__", (
-                        "possible secret in the change set; not committing. Inspect the worktree "
-                        f"{wt} (patterns: {', '.join(hits)})"
+                        "possible secret in the change set; not committing. Lines:\n"
+                        f"{shown}{more}\nInspect them in {wt}. If they are not real secrets "
+                        "(e.g. test fixtures), accept exactly these lines: "
+                        f"`pos resume {run['id']} --from integration --accept-secrets`. If they "
+                        f"are real, remove them: `pos resume {run['id']} --from implementation`."
                     )
             if may_commit and info["changed_files"]:
                 sha = git.commit_all(

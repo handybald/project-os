@@ -6,10 +6,12 @@ patterns, but cannot guarantee that every secret is removed.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import threading
 from pathlib import Path
+from typing import Any
 
 from projectos.exceptions import PathSecurityError
 
@@ -110,3 +112,52 @@ SECRET_PATTERNS = [
 def find_secrets(text: str) -> list[str]:
     """Names of secret patterns found (never the matched values)."""
     return [p.pattern[:40] for p in SECRET_PATTERNS if p.search(text)]
+
+
+SECRET_LABELS = [
+    "private key block",
+    "Telegram bot token",
+    "OpenAI-style key (sk-)",
+    "GitHub token",
+    "AWS access key",
+    "Google API key",
+    "key/secret/password assignment",
+]
+
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def diff_secret_findings(diff_text: str) -> list[dict[str, Any]]:
+    """Secret-pattern hits on the lines a unified diff adds: [{path, line, pattern, digest}].
+
+    Never includes the matched value; `digest` (sha256 of path + added line) identifies the
+    exact line so a human acceptance can be bound to it."""
+    out: list[dict[str, Any]] = []
+    path, line = "", 0
+    for raw in diff_text.splitlines():
+        if raw.startswith("+++ "):
+            target = raw[4:].strip()
+            path = target[2:] if target.startswith("b/") else target
+            continue
+        if raw.startswith("--- "):
+            continue
+        m = _HUNK_RE.match(raw)
+        if m:
+            line = int(m.group(1))
+            continue
+        if raw.startswith("+"):
+            text = raw[1:]
+            for pat, label in zip(SECRET_PATTERNS, SECRET_LABELS, strict=True):
+                if pat.search(text):
+                    digest = hashlib.sha256(f"{path}\0{text}".encode()).hexdigest()
+                    out.append({"path": path, "line": line, "pattern": label, "digest": digest})
+                    break
+            line += 1
+        elif raw.startswith(" "):
+            line += 1
+    return out
+
+
+def findings_fingerprint(findings: list[dict[str, Any]]) -> str:
+    """One hash for an exact set of findings (order-independent)."""
+    return hashlib.sha256("\n".join(sorted(f["digest"] for f in findings)).encode()).hexdigest()

@@ -82,4 +82,6 @@ class Checkpoint(BaseModel):
     # count when a human last resumed the run (limits restart from there).
     state_reviews: dict[str, int] = Field(default_factory=dict)
     calls_base: int = 0
+    # fingerprint of secret-scan findings a human confirmed are not secrets (exact lines)
+    accepted_secrets: str | None = None
     last_rejection: str | None = None  # review state whose rejection the Developer must address
