@@ -348,3 +348,38 @@ def test_preexisting_failure_does_not_block_but_new_failure_does(ctx: Ctx) -> No
     go(orch, rid2)
     tr = ctx.app.store.transitions(rid2)
     assert not any(t["outcome"] == "review_approved" for t in tr)  # engine refused approval
+
+
+def test_digest_puts_the_failing_test_before_noisy_app_error_logs() -> None:
+    noise = [
+        f"01:23:33.{i:03d} Walletify ❌ ERROR [App] Onboarding completion failed: StateError"
+        for i in range(120)
+    ]
+    passing = [f"09:31 +{i}: /w/test/a_test.dart: case {i}" for i in range(200)]
+    failure = [
+        "09:31 +294: /w/test/tx_test.dart: addTransaction inserts to storage and syncs",
+        "01:23:44.976 Walletify ❌ ERROR [TransactionController] Failed to add transaction",
+        "  └─ Error: type 'Null' is not a subtype of type 'SamplePortfolioController'",
+        "#1      TransactionController.addTransaction (package:app/controllers/tx.dart:357:12)",
+        "#3      Declarer.test.<fn> (package:test_api/src/backend/declarer.dart:253:15)",
+        "<asynchronous suspension>",
+        "",
+        "09:31 +294 -1: /w/test/tx_test.dart: addTransaction inserts to storage and syncs [E]",
+        "  No matching calls (actually, no calls at all).",
+        "  test/tx_test.dart 107:13  main.<fn>.<fn>",
+        "09:31 +295 -1: /w/test/tx_test.dart: next case",
+    ]
+    tail = [
+        "09:34 +365 -1: Some tests failed.",
+        "",
+        "Failing tests:",
+        "  /w/test/tx_test.dart: addTransaction inserts to storage and syncs",
+        "The following plugins do not support Swift Package Manager for ios:",
+    ]
+    out = digest_output("\n".join(noise + passing + failure + tail))
+    first = out.split("[diagnostic lines]")[0]
+    assert first.startswith("[failing tests]")
+    assert "type 'Null' is not a subtype" in first and "No matching calls" in first
+    assert "tx_test.dart 107:13" in first and "declarer.dart" not in first
+    assert "Failing tests:" in first and "Swift Package Manager" not in first
+    assert len(out) <= 4000

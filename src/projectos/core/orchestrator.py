@@ -161,7 +161,7 @@ def _tracked_at(cwd: Path, commit: str, rel: str) -> bool:
 
 _PROJECT_FRAME_RE = re.compile(r"(?:file://)?\S*/(?:test|tests|lib|src)/\S+?:\d+")
 _FRAMEWORK_FRAME_RE = re.compile(
-    r"package:(?:flutter|flutter_test|test_api|stack_trace|async|matcher)\b|\(dart:|site-packages/"
+    r"package:(?:flutter|flutter_test|test_api|stack_trace|async|matcher|mockito)\b|\(dart:|site-packages/"
 )
 _FAILED_TEST_RE = re.compile(r"\[E\]\s*$|^\s*FAILED\b|^\s*✗|^\s*not ok\b")
 # Test-runner progress lines of passing tests (e.g. Flutter "00:14 +3 -6: path: name").
@@ -177,6 +177,7 @@ def digest_output(text: str, limit: int = 4000) -> str:
     plus failing-test names and stack frames in the project's own files. Repeated identical
     lines (the same failure in several tests) appear once."""
     lines = text.splitlines()
+    failing = _failure_blocks(lines)
     picked: list[int] = []
     for i, ln in enumerate(lines):
         if _FAILED_TEST_RE.search(ln) or (
@@ -187,7 +188,7 @@ def digest_output(text: str, limit: int = 4000) -> str:
             picked.append(i)
             picked += [j for j in range(i + 1, min(i + 3, len(lines))) if lines[j].strip()]
     diag: list[str] = []
-    seen: set[str] = set()
+    seen: set[str] = set(failing)
     for i in sorted(set(picked)):
         ln = lines[i]
         if ln in seen or _FRAMEWORK_FRAME_RE.search(ln):
@@ -204,7 +205,58 @@ def digest_output(text: str, limit: int = 4000) -> str:
     tail = "\n".join(lines[-15:])
     head = "\n".join(diag)
     out = f"[diagnostic lines]\n{head}\n[last lines]\n{tail}" if diag else tail
+    if failing:
+        # The failing tests come first: app logs printing ERROR/failed (often expected, from
+        # passing tests) must never push the real failure past the limit.
+        out = "[failing tests]\n" + "\n".join(failing) + "\n" + out
     return out[: limit - 20] + "\n[...truncated]" if len(out) > limit else out
+
+
+_FAILING_SUMMARY_RE = re.compile(r"^\s*(Failing tests:|=+ short test summary info =+)\s*$")
+
+
+def _failure_blocks(lines: list[str], max_blocks: int = 5) -> list[str]:
+    """Each failed test with its evidence: the lines it printed since it started (e.g. the
+    caught exception) and the failure message after the marker, without framework frames;
+    plus the runner's closing list of failing tests."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def keep(ln: str) -> None:
+        if (
+            ln.strip()
+            and ln not in seen
+            and not _FRAMEWORK_FRAME_RE.search(ln)
+            and "<asynchronous suspension>" not in ln
+        ):
+            seen.add(ln)
+            out.append(ln)
+
+    blocks = 0
+    for i, ln in enumerate(lines):
+        if _FAILING_SUMMARY_RE.match(ln):
+            keep(ln)
+            for summary_line in lines[i + 1 : i + 11]:
+                # Entries are indented (Flutter) or FAILED/ERROR lines (pytest); anything
+                # else (a blank line, other output) ends the list.
+                if not summary_line.strip() or not (
+                    summary_line[0].isspace() or summary_line.startswith(("FAILED", "ERROR"))
+                ):
+                    break
+                keep(summary_line)
+            continue
+        if not _FAILED_TEST_RE.search(ln) or blocks >= max_blocks:
+            continue
+        blocks += 1
+        start = i
+        while start > 0 and i - start < 24 and not _PROGRESS_RE.match(lines[start - 1]):
+            start -= 1
+        end = i + 1
+        while end < len(lines) and end - i <= 14 and not _PROGRESS_RE.match(lines[end]):
+            end += 1
+        for block_line in lines[start:end]:
+            keep(block_line)
+    return out
 
 
 def _head(text: str, limit: int) -> str:
