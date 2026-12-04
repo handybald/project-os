@@ -587,6 +587,12 @@ def configure(
     merge_cmd: list[str] = typer.Option(
         [], "--merge-cmd", help="Extra JSON argv the merge gate runs (e.g. a build)."
     ),
+    clear_checks: bool = typer.Option(
+        False,
+        "--clear-checks",
+        help="Remove the project-level test/lint/typecheck commands (e.g. when a component "
+        "with its own environment replaces them).",
+    ),
 ) -> None:
     """Update a project's .projectos/config.yaml (validated; commands are argv arrays)."""
     a = get_app()
@@ -605,6 +611,9 @@ def configure(
             out.append(argv)
         return out
 
+    if clear_checks:
+        v = cfg.verification
+        v.test_commands, v.lint_commands, v.typecheck_commands = [], [], []
     if test_cmd:
         cfg.verification.test_commands = parse(test_cmd)
     if lint_cmd:
@@ -2068,6 +2077,11 @@ def components_add(
     trigger: list[str] = typer.Option([], "--trigger", help="Glob of files that trigger it."),
     network: str = typer.Option("none", "--network", help="none | prepare"),
     timeout: int = typer.Option(900, "--timeout"),
+    allow_build_scripts: bool = typer.Option(
+        False,
+        "--allow-build-scripts",
+        help="Let installs run dependency scripts (npm lifecycle scripts, pip source builds).",
+    ),
 ) -> None:
     """Add (or replace) a component's preparation and verification commands."""
     from projectos.core import components as comps
@@ -2082,6 +2096,8 @@ def components_add(
             fail(f"cannot derive checks from {directory}/package.json (scripts lint/build/test)")
         data = dict(found or {})
     data.update({"name": name, "path": directory, "timeout_seconds": timeout})
+    if allow_build_scripts:
+        data["allow_lifecycle_scripts"] = True
     for key, items in (
         ("prepare", prepare),
         ("lint", lint),

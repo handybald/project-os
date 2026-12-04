@@ -14,6 +14,7 @@ user's npm configuration (which may hold registry tokens) is not read.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -77,12 +78,25 @@ def check_command(argv: list[str], allow_lifecycle_scripts: bool = False) -> Non
     if not argv or not all(isinstance(a, str) and a for a in argv):
         raise ValueError("a command must be a non-empty argv array of non-empty strings")
     exe = Path(argv[0]).name
-    if "/" in argv[0] or exe not in ALLOWED_EXECUTABLES:
+    venv_tool = _VENV_TOOL.match(argv[0])
+    if not (venv_tool or ("/" not in argv[0] and _allowed_name(exe))):
         raise ValueError(
             f"{argv[0]!r} is not an allowed component executable "
-            f"({', '.join(sorted(ALLOWED_EXECUTABLES))})"
+            f"({', '.join(sorted(ALLOWED_EXECUTABLES))}, python3.N, or a tool of a virtualenv "
+            "the component creates, e.g. .venv/bin/python)"
         )
+    if venv_tool:
+        exe = "pip" if exe.startswith("pip") else "pytest" if exe == "pytest" else "python"
     lowered = [a.lower() for a in argv[1:]]
+    binary_only = "--only-binary=:all:" in lowered or ("--only-binary", ":all:") in set(
+        itertools.pairwise(lowered)
+    )
+    if _pip_install(exe, lowered) and not allow_lifecycle_scripts and not binary_only:
+        raise ValueError(
+            f"{' '.join(argv)!r} must pass --only-binary=:all: (building source packages "
+            "runs their setup code; allowed only when the component sets "
+            "allow_lifecycle_scripts)"
+        )
     bad = FORBIDDEN_ARGS.intersection(lowered)
     if bad:
         raise ValueError(f"{' '.join(argv)!r}: {', '.join(sorted(bad))} is never run by Project OS")
@@ -101,6 +115,26 @@ def check_command(argv: list[str], allow_lifecycle_scripts: bool = False) -> Non
                 f"{' '.join(argv)!r} must pass --ignore-scripts (dependency lifecycle scripts "
                 "are not run unless the component sets allow_lifecycle_scripts)"
             )
+
+
+# A virtualenv's own tools, relative to the component directory (created by its prepare step).
+_VENV_TOOL = re.compile(r"^\.?venv[\w.-]*/bin/(python3?(\.\d{1,2})?|pytest|pip3?)$")
+_PY_VERSIONED = re.compile(r"^python3\.\d{1,2}$")
+
+
+def _allowed_name(exe: str) -> bool:
+    return exe in ALLOWED_EXECUTABLES or bool(_PY_VERSIONED.match(exe))
+
+
+def _pip_install(exe: str, args: list[str]) -> bool:
+    """`pip install …` or `python -m pip install …`."""
+    if exe in ("pip", "pip3"):
+        rest = args
+    elif exe.startswith("python") and args[:2] == ["-m", "pip"]:
+        rest = args[2:]
+    else:
+        return False
+    return next((a for a in rest if not a.startswith("-")), "") == "install"
 
 
 def environment(run_dir: Path, *, network: bool) -> dict[str, str]:

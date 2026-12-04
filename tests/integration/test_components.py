@@ -81,6 +81,11 @@ def calls(ctx: Ctx, rid: str, role: str) -> int:
         ["/bin/sh", "-c", "x"],
         ["curl", "https://example.com"],
         ["git", "push"],
+        ["/opt/homebrew/bin/python3.12", "-V"],  # absolute paths: never
+        ["../venv/bin/python", "-V"],
+        ["venv/bin/bash", "-c", "x"],
+        ["python3.12", "-m", "pip", "install", "-r", "requirements.txt"],  # source builds
+        [".venv/bin/pip", "install", "requests"],
     ],
 )
 def test_unsafe_commands_are_refused(argv: list[str]) -> None:
@@ -96,10 +101,23 @@ def test_unsafe_commands_are_refused(argv: list[str]) -> None:
         ["npm", "run", "lint"],
         ["bash", "-n", "scripts/x.sh"],
         ["flutter", "test"],
+        ["python3.12", "-m", "venv", ".venv312"],
+        [".venv312/bin/python", "-m", "pip", "install", "--only-binary=:all:", "-r", "r.txt"],
+        [".venv/bin/pip", "install", "--only-binary", ":all:", "pytest"],
+        [".venv312/bin/python", "-m", "pytest", "-q"],
+        ["venv/bin/pytest", "-q"],
+        [".venv/bin/python", "-m", "pip", "check"],
     ],
 )
 def test_safe_commands_are_accepted(argv: list[str]) -> None:
     components.check_command(argv)
+
+
+def test_pip_source_builds_need_the_explicit_component_opt_in() -> None:
+    components.check_command(
+        ["python3", "-m", "pip", "install", "-r", "requirements.txt"],
+        allow_lifecycle_scripts=True,
+    )
 
 
 def test_config_with_unsafe_component_command_is_rejected() -> None:
