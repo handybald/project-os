@@ -499,8 +499,9 @@ class Orchestrator:
             raise ValidationError(
                 f"{run_id} stopped at {stopped!r}; resume from one of: {', '.join(sorted(allowed))}"
             )
+        restored = ""
         if cp.worktree and not Path(cp.worktree).exists():
-            raise ConflictError(f"{run_id} worktree is gone; re-run the task instead")
+            restored = self._restore_worktree(run_id, proj, cp)
         if state == stopped and self.reopen_permission_gate(run_id):
             # Blocked on an authorizable protected-path change: ask for a grant and keep the
             # existing implementation instead of repeating it.
@@ -529,7 +530,7 @@ class Orchestrator:
             detail={"from": stopped, "to": state},
         )
         self._emit("run.resumed", self.store.get_run(run_id), f"{run_id} resumed at {state}")
-        return f"queued at {state}"
+        return f"queued at {state}" + (f"; {restored}" if restored else "")
 
     def rebase_run(self, run_id: str, ref: str, actor: str = "cli") -> str:
         """Re-cut a run's branch and worktree from another base (e.g. an unmerged feature
@@ -1802,6 +1803,33 @@ class Orchestrator:
                     )
                 return str(stored["status"]), str(stored.get("summary", ""))
         return None
+
+    def _restore_worktree(self, run_id: str, proj: ProjectHandle, cp: Checkpoint) -> str:
+        """The run's worktree was removed (e.g. by `pos cleanup`). Committed work lives on the
+        branch: re-attach a worktree to it. No work yet (branch at its base or missing): drop
+        both so the next step cuts a fresh branch from the run's current base."""
+        wt = Path(str(cp.worktree))
+        git.git(proj.root, "worktree", "prune", check=False)
+        has_branch = bool(cp.branch) and git.branch_exists(proj.root, str(cp.branch))
+        if has_branch and cp.base_commit and git.rev(proj.root, str(cp.branch)) != cp.base_commit:
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            git.git(proj.root, "worktree", "add", str(wt), str(cp.branch))
+            self._install_worktree_files(proj, wt)
+            note = f"worktree re-created on {cp.branch} (committed work kept)"
+        else:
+            if has_branch:
+                git.git(proj.root, "branch", "-D", str(cp.branch))
+            cp.worktree, cp.branch, cp.base_commit = None, None, None
+            note = "worktree was gone and held no work; a fresh branch is cut from the base"
+        self.store.audit(
+            actor="engine",
+            channel="engine",
+            action="run.worktree_restored",
+            target=run_id,
+            allowed=True,
+            detail={"note": note},
+        )
+        return note
 
     def _accept_secret_findings(self, run_id: str, cp: Checkpoint, actor: str) -> str:
         """A human confirms the current secret-scan hits are not secrets. The acceptance is

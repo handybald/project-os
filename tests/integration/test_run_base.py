@@ -98,3 +98,53 @@ def test_recut_refused_once_work_exists_or_ref_unknown(ctx: Ctx) -> None:
         orch.rebase_run(rid, ref, actor="owner")
     with pytest.raises(ValidationError, match="not a commit"):
         orch.rebase_run(rid, "no-such-branch", actor="owner")
+
+
+def test_resume_after_cleanup_removed_an_empty_worktree_cuts_a_fresh_one(ctx: Ctx) -> None:
+    ctx.scenario(
+        {
+            "implementation": [
+                {"status": "blocked", "summary": "needs a capable provider"},
+                {"status": "success", "write_files": {"a.py": "x = 1\n"}},
+            ],
+            "evaluation": [
+                {"status": "blocked", "summary": "stop"},
+                {"status": "review_approved", "summary": "ok"},
+            ],
+        }
+    )
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Thing")
+    assert go(orch, rid) == RunStatus.BLOCKED
+    cp = ctx.app.store.run_checkpoint(rid)
+    git(ctx.repo, "worktree", "remove", "--force", str(cp.worktree))
+    # main moved on meanwhile: the fresh branch starts from it
+    (ctx.repo / "new.txt").write_text("n\n")
+    git(ctx.repo, "add", "new.txt")
+    git(ctx.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "later")
+    msg = orch.resume_from(rid, "implementation", actor="owner")
+    assert "held no work" in msg
+    assert go(orch, rid) == RunStatus.AWAITING_APPROVAL
+    wt = Path(str(ctx.app.store.run_checkpoint(rid).worktree))
+    assert (wt / "a.py").exists() and (wt / "new.txt").exists()
+
+
+def test_resume_after_cleanup_reattaches_a_branch_with_commits(ctx: Ctx) -> None:
+    ctx.scenario(
+        {
+            "implementation": [{"status": "blocked", "summary": "stop"}],
+            "evaluation": [{"status": "blocked", "summary": "stop"}],
+        }
+    )
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Thing")
+    assert go(orch, rid) == RunStatus.BLOCKED
+    cp = ctx.app.store.run_checkpoint(rid)
+    wt = Path(str(cp.worktree))
+    (wt / "kept.py").write_text("k = 1\n")
+    git(wt, "add", "kept.py")
+    git(wt, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", "work")
+    git(ctx.repo, "worktree", "remove", "--force", str(wt))
+    msg = orch.resume_from(rid, "implementation", actor="owner")
+    assert "committed work kept" in msg and (wt / "kept.py").exists()
+    assert ctx.app.store.run_checkpoint(rid).branch == cp.branch
