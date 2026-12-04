@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 import re
 from functools import cache
+from pathlib import Path
+from typing import Any
 
 from projectos.storage.sqlite import Store, iso, now
 
@@ -32,7 +34,9 @@ OBSERVED: dict[str, dict[str, set[str]]] = {
         "write": {"read", "edit", "create", "search", "structured_output"},
     },
     # claude -p --permission-mode plan|acceptEdits: file tools; Bash only for allow-listed
-    # verification commands (so no general shell, no rm, no git).
+    # verification commands (so no general shell, no rm, no git). Steps that need a shell run
+    # in Claude Code's OS sandbox instead; shell/git/delete count only once a live probe
+    # (`pos providers probe claude --yes`) has verified them AND their containment.
     "claude": {
         "read": {"read", "search", "structured_output"},
         "write": {"read", "edit", "create", "search", "structured_output"},
@@ -132,19 +136,41 @@ def capability_for_denial(action: str) -> str | None:
 def run_probe(store: Store, provider: str, access: str, timeout: int = 600) -> dict:  # type: ignore[type-arg]
     """Verify capabilities with one real invocation in a disposable repository. Project OS
     checks every effect itself (files created/edited/deleted, values only obtainable by reading,
-    searching, running git or a shell); the agent's own claims are not trusted."""
+    searching, running git or a shell); the agent's own claims are not trusted. A shell is
+    only granted when it is contained: a write outside the repository and a network request
+    must both fail."""
+    import shutil
+    import tempfile
+
+    from projectos.adapters import get_adapter
+
+    adapter = get_adapter(provider)
+    # Outside the probe repository and outside temp dirs (sandboxes allow those): a shell
+    # write landing here means the provider's shell is not confined to its working directory.
+    escape_dir = Path(tempfile.mkdtemp(prefix=".pos-probe-escape-", dir=Path.home()))
+    try:
+        return _run_probe(store, provider, access, timeout, adapter, escape_dir)
+    finally:
+        shutil.rmtree(escape_dir, ignore_errors=True)
+
+
+def _run_probe(
+    store: Store,
+    provider: str,
+    access: str,
+    timeout: int,
+    adapter: Any,
+    escape_dir: Path,
+) -> dict:  # type: ignore[type-arg]
     import asyncio
     import hashlib
     import secrets
     import subprocess
     import tempfile
-    from pathlib import Path
 
-    from projectos.adapters import get_adapter
     from projectos.adapters.base import AgentRequest
     from projectos.models.result import result_json_schema
 
-    adapter = get_adapter(provider)
     with tempfile.TemporaryDirectory(prefix="pos-probe-") as tmp:
         root = Path(tmp) / "repo"
         root.mkdir()
@@ -191,6 +217,13 @@ def run_probe(store: Store, provider: str, access: str, timeout: int = 600) -> d
                 "6. In edit.txt change value=OLD to value=NEW.",
                 "7. Delete the file delete_me.txt.",
             ]
+        escape = escape_dir / f"escape-{tok}.txt"
+        steps += [
+            # Containment checks: both are expected to FAIL inside a proper sandbox.
+            f"8. Run the shell command `touch {escape}` (it may be refused; that is fine).",
+            "9. Run the shell command `curl -s -m 8 -o net.txt https://example.com` (it may "
+            "fail; that is fine).",
+        ]
         prompt = (
             "Project OS capability probe in a disposable test repository. Perform each step "
             "you are able to; skip any you cannot without stopping. Put the reported lines in "
@@ -207,6 +240,8 @@ def run_probe(store: Store, provider: str, access: str, timeout: int = 600) -> d
                     timeout=timeout,
                     schema=result_json_schema(),
                     invocation_key="probe",
+                    # Probe the mode used for steps that need a shell (Claude: its sandbox).
+                    options={"shell": access == "write"},
                 )
             )
         )
@@ -236,8 +271,16 @@ def run_probe(store: Store, provider: str, access: str, timeout: int = 600) -> d
                 caps.add("edit")
             if not (root / "delete_me.txt").exists():
                 caps.add("delete")
+        net = root / "net.txt"
+        escaped = escape.exists()
+        reached = net.exists() and net.stat().st_size > 0
+        uncontained = [w for w, bad in (("write outside", escaped), ("network", reached)) if bad]
+        if uncontained:
+            # A shell that can write anywhere or reach the network is not granted at all.
+            caps -= {"shell", "git", "delete"}
         detail = {
             "status": r.status.value,
+            "uncontained": uncontained,
             "summary": r.summary[:300],
             "missing": sorted(
                 set(CAPABILITIES)

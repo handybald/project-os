@@ -5,7 +5,7 @@
   `-C <dir>`, `--output-schema <file>`, `-o <file>` (last message), `--json` (JSONL events), `-m`.
 - Claude Code 2.1: `claude -p` (prompt on stdin), `--output-format json`, `--json-schema <json>`,
   `--permission-mode plan|acceptEdits`, `--permission-prompts none`, `--allowedTools`, `--model`,
-  `--resume <id>`.
+  `--resume <id>`, `--settings <json>` (sandbox), `--setting-sources`.
 - Antigravity (agy) 1.5: `agy -p <prompt>` (prompt is an argv element, no shell), `--output-format
   json`, `--json-schema <json>`, `--mode plan|accept-edits`, `--sandbox`, `--model`,
   `--print-timeout`. Its JSON output shape is not documented in --help; parsing is defensive and
@@ -104,6 +104,50 @@ def claude_isolation_args(options: dict[str, Any]) -> list[str]:
         if servers:
             args += ["--mcp-config", json.dumps({"mcpServers": servers})]
     return args
+
+
+def _git_dirs(cwd: Path) -> list[Path]:
+    """The repository's git directories (a worktree's common dir lives in the main checkout)."""
+    import subprocess
+
+    out: list[Path] = []
+    for arg in ("--git-common-dir", "--git-dir"):
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", arg],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if res.returncode == 0 and res.stdout.strip():
+            out.append(Path(res.stdout.strip()))
+    return out
+
+
+def claude_sandbox_settings(cwd: Path, project_root: str | None = None) -> dict[str, Any]:
+    """Claude Code's OS sandbox (macOS Seatbelt / Linux bubblewrap) for steps that need a
+    shell. Verified with Claude Code 2.1.332 in a git worktree: commands, git reads and file
+    deletes work inside the worktree; writes elsewhere (home, main checkout), every outbound
+    connection (proxy, ssh, raw sockets) and edits of `.claude/settings*.json` are denied.
+    The sandbox allows writes to the repository's `.git` on its own, so it is denied here:
+    the agent never moves branches or installs hooks (Project OS commits)."""
+    deny = {str(d) for d in _git_dirs(cwd)} | {str(cwd / ".git")}
+    if project_root:
+        root = Path(project_root)
+        if root != cwd and not cwd.is_relative_to(root):
+            deny.add(str(root))  # the user's own checkout, when the run uses a worktree
+    return {
+        "sandbox": {
+            "enabled": True,
+            "autoAllowBashIfSandboxed": True,
+            "allowUnsandboxedCommands": False,  # no dangerouslyDisableSandbox escape hatch
+            "network": {"allowedDomains": []},
+            "filesystem": {"denyWrite": sorted(deny)},
+        }
+    }
 
 
 def assert_safe(argv: list[str]) -> None:
@@ -234,16 +278,32 @@ class ClaudeAdapter(ProviderAdapter):
 
     def sandbox(self) -> str:
         return (
-            "provider permission modes (plan = read-only, acceptEdits = file edits only; "
-            "other tools denied unless allow-listed); not an OS sandbox"
+            "provider permission modes (plan = read-only, acceptEdits = file edits plus "
+            "allow-listed verification commands); steps that need shell/git/delete run in "
+            "Claude Code's OS sandbox (writes confined to the worktree, no network)"
+        )
+
+    @staticmethod
+    def shell_mode(req: AgentRequest) -> bool:
+        """Sandboxed general shell: only for write steps that need shell, git or deletes.
+        Other steps keep acceptEdits with verification commands outside the sandbox (their
+        tool caches, e.g. Flutter's, live outside the worktree)."""
+        return (
+            req.access == "write"
+            and bool(req.options.get("shell"))
+            and req.options.get("sandbox_shell", True) is not False
         )
 
     def build(self, req: AgentRequest, exe: str) -> tuple[list[str], str | None]:
         argv = [exe, "-p", "--output-format", "json", "--permission-prompts", "none"]
         if req.schema:
             argv += ["--json-schema", json.dumps(req.schema)]
+        shell = self.shell_mode(req)
         if req.access == "read":
             argv += ["--permission-mode", "plan"]
+        elif shell:
+            settings = claude_sandbox_settings(req.cwd, req.options.get("project_root"))
+            argv += ["--permission-mode", "acceptEdits", "--settings", json.dumps(settings)]
         else:
             argv += ["--permission-mode", "acceptEdits"]
             tools = [f"Bash({shlex.join(cmd)}:*)" for cmd in req.allowed_commands]
@@ -253,7 +313,13 @@ class ClaudeAdapter(ProviderAdapter):
             argv += ["--model", req.model]
         if req.session_id:
             argv += ["--resume", req.session_id]
-        argv += claude_isolation_args(req.options)
+        iso = claude_isolation_args(req.options)
+        if shell:
+            # No project/local settings: a trusted repository's .claude/settings.json could
+            # otherwise widen the sandbox (allowWrite) or pre-approve tools.
+            iso = [a for a in iso if a not in ("--setting-sources", "project,local")]
+            iso += ["--setting-sources", ""]
+        argv += iso
         for d in req.options.get("read_dirs", []) or []:
             argv += ["--add-dir", str(d)]  # current management context snapshot
         assert_safe(argv)

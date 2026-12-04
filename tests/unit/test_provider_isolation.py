@@ -74,6 +74,49 @@ def test_claude_isolation_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     ]
 
 
+def test_claude_shell_steps_run_in_its_sandbox_with_git_dirs_denied(tmp_path: Path) -> None:
+    import json
+    import subprocess
+
+    main = tmp_path / "main"
+    main.mkdir()
+    for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "x"]):
+        subprocess.run(
+            ["git", "-c", "user.email=p@e", "-c", "user.name=p", *args], cwd=main, check=True
+        )
+    wt = tmp_path / "wt"
+    subprocess.run(["git", "worktree", "add", "-q", str(wt)], cwd=main, check=True)
+    (tmp_path / "run").mkdir()
+
+    def build(**options: object) -> list[str]:
+        r = AgentRequest(
+            role="developer",
+            prompt="P",
+            cwd=wt,
+            access="write",
+            run_dir=tmp_path / "run",
+            allowed_commands=[["pytest", "-q"]],
+            options={"project_root": str(main), **options},
+        )
+        return get_adapter("claude").build(r, "/bin/claude")[0]
+
+    plain = build()
+    assert "--settings" not in plain and "Bash(pytest -q:*)" in plain
+    assert plain[plain.index("--setting-sources") + 1] == "project,local"
+
+    argv = build(shell=True)
+    sandbox = json.loads(argv[argv.index("--settings") + 1])["sandbox"]
+    assert sandbox["enabled"] and sandbox["autoAllowBashIfSandboxed"]
+    assert sandbox["allowUnsandboxedCommands"] is False
+    assert sandbox["network"]["allowedDomains"] == []
+    deny = sandbox["filesystem"]["denyWrite"]
+    common = str((main / ".git").resolve())
+    assert common in deny and str(main.resolve()) in {str(Path(d).resolve()) for d in deny}
+    assert argv[argv.index("--setting-sources") + 1] == ""  # no repo settings can widen it
+    assert "--allowedTools" not in argv and "--dangerously-skip-permissions" not in argv
+    assert "--settings" not in build(shell=True, sandbox_shell=False)
+
+
 def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> None:
     b = tmp_path / "bin"
     b.mkdir(exist_ok=True)

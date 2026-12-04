@@ -200,7 +200,17 @@ declares extra needs (`required_capabilities`, e.g. `delete`); weighted selectio
 among the capable providers only. If a provider's sandbox denies an action (e.g. Antigravity
 denies shell), the same step continues on another authorized, capable provider — same
 worktree, plan and decisions, no Manager call; if none exists the run blocks with the exact
-recovery command. Per-run/per-task choice without changing global config:
+recovery command.
+
+**Claude and shell.** By default Claude edits files and runs only the project's verification
+commands. Steps that need shell, git or deletes run Claude Code inside its OS sandbox (passed
+per call with `--settings`; your Claude config is untouched): writes are confined to the
+worktree, the repository's `.git` and your checkout are read-only, and all network is blocked.
+Claude gets shell/git/delete only after `pos providers probe claude --yes` verifies them *and*
+that a write outside the repository and a network request both fail. Opt out with the
+provider option `sandbox_shell: false`.
+
+Per-run/per-task choice without changing global config:
 
 ```bash
 pos run walletify --task WAL-001 --provider developer=codex

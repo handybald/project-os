@@ -1370,6 +1370,9 @@ class Orchestrator:
                 "scenario_key": name,
                 "review": sdef.review,
                 "read_dirs": [str(snapshot.path)] if snapshot else [],
+                # The step needs a general shell: adapters with a mode for it use it (Claude
+                # Code: its OS sandbox). Without the need they keep the narrower mode.
+                "shell": bool(required & {"shell", "git", "delete"}),
             },
         )
         before = self._fingerprint(cwd, cp) if sdef.access == "write" else {}

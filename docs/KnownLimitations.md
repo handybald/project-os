@@ -16,6 +16,12 @@ Verified = exercised by the automated test suite. Everything else is stated expl
 - **Isolation**: the git worktree is not a security boundary. Filesystem/network limits for agents
   depend on provider sandboxes. Protected-path enforcement detects changes after a state and
   blocks the run; it does not prevent the write.
+- **Claude sandboxed shell** (steps needing shell/git/delete): verified on macOS with Claude
+  Code 2.1.332 (worktree writes only; `.git`, checkout and home read-only; no network). The
+  sandbox can still *read* files outside the worktree (as Codex's can); with no network and the
+  integration secret scan, they cannot leave except as visible changes. Tools that write caches
+  outside the worktree (Flutter, Gradle, pub) fail inside it; Project OS runs verification
+  itself. Linux needs bubblewrap; the probe withholds the capability if containment fails.
 - **Repo content is sent to the configured provider** in prompts. No secret scanning of prompts.
 - **Natural-language Telegram requests** are not implemented (structured commands only).
 - **Autonomy Level 3** is not implemented (treated as Level 2). No PR creation (`github.py` not
