@@ -82,6 +82,7 @@ class Checkpoint(BaseModel):
     # count when a human last resumed the run (limits restart from there).
     state_reviews: dict[str, int] = Field(default_factory=dict)
     calls_base: int = 0
+    elapsed_base: float = 0.0  # duration limit counts from the last human resume
     # paused for a provider rate limit: the daemon resumes the run at this time (ISO UTC)
     resume_at: str | None = None
     # code review of another run's unmerged work: {task, run_id, branch, base_commit, head}

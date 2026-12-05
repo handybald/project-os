@@ -2531,6 +2531,11 @@ def telegram_configure(
     allow_remote_approval: bool | None = typer.Option(
         None, "--allow-remote-approval/--deny-remote-approval"
     ),
+    allow_remote_merge: bool | None = typer.Option(
+        None,
+        "--allow-remote-merge/--deny-remote-merge",
+        help="Merge approved runs from Telegram, for every project (needs remote approval).",
+    ),
 ) -> None:
     """Configure the bot. The token never goes into config files."""
     if store_token:
@@ -2551,6 +2556,8 @@ def telegram_configure(
             tg.allow_remote_execution = allow_remote_execution
         if allow_remote_approval is not None:
             tg.allow_remote_approval = allow_remote_approval
+        if allow_remote_merge is not None:
+            tg.allow_remote_merge = allow_remote_merge
 
     _update_telegram(mutate)
     telegram_status()

@@ -577,6 +577,7 @@ class Orchestrator:
         # A human's explicit go-ahead restarts the loop limits (work and history are kept).
         cp.repair_iterations, cp.review_iterations, cp.state_reviews = 0, 0, {}
         cp.calls_base = cp.agent_calls
+        cp.elapsed_base = cp.elapsed_seconds
         self.store.add_transition(run_id, stopped, "resumed_by_human", state)
         self.store.update_run(
             run_id, status=RunStatus.QUEUED, checkpoint=cp, error="", expected_status=[status]
@@ -914,7 +915,7 @@ class Orchestrator:
                 )
                 self._emit("run.paused", run, f"{run_id} paused at {cp.state}")
                 return RunStatus.PAUSED
-            if cp.elapsed_seconds > max_seconds:
+            if cp.elapsed_seconds - cp.elapsed_base > max_seconds:
                 return self._block(
                     run_id, cp, wf, f"duration limit of {max_seconds // 60} minutes exceeded"
                 )

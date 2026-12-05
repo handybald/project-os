@@ -260,4 +260,5 @@ def test_human_resume_restarts_loop_limits(ctx: Ctx) -> None:
     cp = ctx.app.store.run_checkpoint(rid)
     assert (cp.repair_iterations, cp.review_iterations, cp.state_reviews) == (0, 0, {})
     assert cp.calls_base == cp.agent_calls
+    assert cp.elapsed_base == cp.elapsed_seconds
     assert asyncio.run(orch.execute(rid)) == RunStatus.AWAITING_APPROVAL
