@@ -28,7 +28,7 @@ states:
   verification:
     type: deterministic
     commands_from: [lint, typecheck, test]
-    transitions: {success: acceptance, skipped: acceptance, failure: evaluation}
+    transitions: {success: acceptance, skipped: acceptance, failure: implementation}
   acceptance:
     type: agent
     role: qa

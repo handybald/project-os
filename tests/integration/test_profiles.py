@@ -38,7 +38,7 @@ def test_profile_resolution(ctx: Ctx) -> None:
 
 
 def test_fast_flow_manager_corrects_developer(ctx: Ctx) -> None:
-    ctx.configure(test_commands=[PASS])
+    ctx.configure(test_commands=[[sys.executable, "-c", "import greet"]])  # both pass
     ctx.scenario(
         {
             "plan": [{"status": "success", "summary": "plan", "details": "Create greet.py"}],
@@ -66,6 +66,24 @@ def test_fast_flow_manager_corrects_developer(ctx: Ctx) -> None:
     calls = [i["role"] for i in ctx.app.store.invocations(rid)]
     assert calls == ["manager", "developer", "manager", "developer", "manager"]
     assert "reviewer" not in calls and "architect" not in calls
+
+
+def test_failed_tests_go_straight_back_to_the_developer(ctx: Ctx) -> None:
+    ctx.configure(test_commands=[PASS])
+    ctx.scenario(
+        {
+            "implementation": [dev(BAD), dev(GOOD)],
+            "evaluation": [{"status": "review_approved", "summary": "ok"}],
+        }
+    )
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Add greet()")
+    assert go(ctx, orch, rid) == RunStatus.AWAITING_APPROVAL
+    # No Manager call just to relay a test failure: one evaluation, after tests pass.
+    calls = [i["role"] for i in ctx.app.store.invocations(rid)]
+    assert calls == ["manager", "developer", "developer", "manager"]
+    prompts = sorted(ctx.app.paths.runs_dir.joinpath(rid).glob("*implementation.prompt.md"))
+    assert "AssertionError" in prompts[1].read_text()  # the failure output itself
 
 
 def test_engine_overrides_manager_approval_of_failed_tests(ctx: Ctx) -> None:

@@ -28,7 +28,7 @@ states:
   verification:
     type: deterministic
     commands_from: [lint, typecheck, test]
-    transitions: {success: evaluation, skipped: evaluation, failure: evaluation}
+    transitions: {success: evaluation, skipped: evaluation, failure: implementation}
   evaluation:
     type: agent
     role: manager
