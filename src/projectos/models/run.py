@@ -82,6 +82,10 @@ class Checkpoint(BaseModel):
     # count when a human last resumed the run (limits restart from there).
     state_reviews: dict[str, int] = Field(default_factory=dict)
     calls_base: int = 0
+    # paused for a provider rate limit: the daemon resumes the run at this time (ISO UTC)
+    resume_at: str | None = None
+    # code review of another run's unmerged work: {task, run_id, branch, base_commit, head}
+    review_target: dict[str, Any] | None = None
     # fingerprint of secret-scan findings a human confirmed are not secrets (exact lines)
     accepted_secrets: str | None = None
     last_rejection: str | None = None  # review state whose rejection the Developer must address

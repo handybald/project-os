@@ -148,3 +148,34 @@ def test_resume_after_cleanup_reattaches_a_branch_with_commits(ctx: Ctx) -> None
     msg = orch.resume_from(rid, "implementation", actor="owner")
     assert "committed work kept" in msg and (wt / "kept.py").exists()
     assert ctx.app.store.run_checkpoint(rid).branch == cp.branch
+
+
+def test_review_of_a_task_reads_its_unmerged_branch_and_diff(ctx: Ctx) -> None:
+    from projectos.core.task_manager import TaskManager
+
+    ctx.scenario(
+        {
+            "implementation": [
+                {"status": "success", "write_files": {"greet.py": "def greet():\n    return 1\n"}}
+            ],
+            "analysis": [{"status": "review_approved", "summary": "looks fine"}],
+        }
+    )
+    orch = Orchestrator(ctx.app)
+    tid = TaskManager(ctx.project).create(title="Greeting", acceptance_criteria=["works"]).meta.id
+    impl = orch.create_run("demo", "fast", task_id=tid)
+    assert go(orch, impl) == RunStatus.AWAITING_APPROVAL  # approved later; not merged
+    rev = orch.create_run("demo", "code-review", objective=f"Independent review of {tid}")
+    cp = ctx.app.store.run_checkpoint(rev)
+    assert cp.review_target and cp.review_target["run_id"] == impl
+    assert (Path(str(cp.worktree)) / "greet.py").exists()  # the branch, not main
+    assert not (ctx.repo / "greet.py").exists()
+    go(orch, rev)
+    prompt = next(orch.run_dir(rev).glob("*-analysis.prompt.md")).read_text()
+    assert "+def greet():" in prompt and "No diff available" not in prompt
+
+
+def test_review_of_an_unknown_or_merged_task_reviews_the_base(ctx: Ctx) -> None:
+    orch = Orchestrator(ctx.app)
+    rev = orch.create_run("demo", "code-review", objective="Independent review of DEMO-999")
+    assert ctx.app.store.run_checkpoint(rev).review_target is None

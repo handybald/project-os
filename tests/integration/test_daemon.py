@@ -97,3 +97,77 @@ async def test_second_daemon_refused(ctx: Ctx) -> None:
     finally:
         d.stopping.set()
         await asyncio.wait_for(task, 30)
+
+
+async def test_daemon_restarts_itself_when_the_code_changes(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from projectos.daemon import service
+
+    execs: list[list[str]] = []
+    monkeypatch.setattr(service.os, "execv", lambda exe, argv: execs.append(argv))
+    d = Daemon(ctx.app, poll_interval=0.05, enable_telegram=False)
+    task = asyncio.ensure_future(d.run())
+    try:
+        await wait_for(lambda: ctx.app.paths.socket_path.exists())
+        monkeypatch.setattr(service, "code_fingerprint", lambda: (0, 0))  # "updated"
+        d._code_at = 0.0
+        await asyncio.wait_for(task, 30)
+    finally:
+        d.stopping.set()
+    assert d.reexec and execs and execs[0][-3:] == ["start", "--foreground", "--no-telegram"]
+
+
+async def test_run_with_invalid_project_config_is_blocked_not_left_queued(ctx: Ctx) -> None:
+    from projectos.core.orchestrator import Orchestrator
+
+    rid = Orchestrator(ctx.app).create_run("demo", "fast", objective="Thing")
+    cfg = ctx.repo / ".projectos" / "config.yaml"
+    cfg.write_text(cfg.read_text() + "\nnot_a_setting: 1\n")
+    d = Daemon(ctx.app, poll_interval=0.05, enable_telegram=False)
+    task = asyncio.ensure_future(d.run())
+    try:
+        await wait_for(lambda: ctx.app.store.get_run(rid)["status"] == "blocked")
+    finally:
+        d.stopping.set()
+        await asyncio.wait_for(task, 30)
+    err = ctx.app.store.get_run(rid)["error"]
+    assert "not started: invalid configuration" in err and f"pos resume {rid} --from" in err
+
+
+async def test_rate_limited_run_pauses_with_a_reset_time_and_the_daemon_resumes_it(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from projectos.adapters import providers as prov
+    from projectos.adapters.base import AgentResponse, harness_result
+    from projectos.core.orchestrator import Orchestrator
+    from projectos.models.result import ResultStatus
+    from projectos.models.run import Checkpoint
+    from tests.integration.test_routing import set_agents
+
+    async def limited(self, req, cancel=None):  # type: ignore[no-untyped-def]
+        return AgentResponse(
+            harness_result(
+                ResultStatus.RATE_LIMITED, "usage limit; try again at Nov 26th, 2099 1:33 AM"
+            )
+        )
+
+    monkeypatch.setattr(prov.CodexAdapter, "invoke", limited)
+    monkeypatch.setattr("projectos.core.routing.installed", lambda p: True)
+    set_agents(ctx, {"developer": {"provider": "codex", "providers": {"codex": 1}}})
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Thing")
+    assert await orch.execute(rid) == RunStatus.PAUSED
+    run = ctx.app.store.get_run(rid)
+    cp = Checkpoint.model_validate_json(run["checkpoint"])
+    assert cp.resume_at and cp.resume_at.startswith("2099-11-26")
+    assert "continues automatically at 2099-11-26" in run["error"]
+    d = Daemon(ctx.app, poll_interval=0.05, enable_telegram=False)
+    d._auto_resume()
+    assert ctx.app.store.get_run(rid)["status"] == "paused"  # not reset yet
+    cp.resume_at = "2000-01-01T00:00:00+00:00"  # the reset time has passed
+    ctx.app.store.update_run(rid, checkpoint=cp)
+    d._resume_at = 0.0
+    d._auto_resume()
+    assert ctx.app.store.get_run(rid)["status"] == "queued"
+    assert ctx.app.store.run_checkpoint(rid).resume_at is None

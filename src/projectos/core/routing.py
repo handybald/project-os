@@ -113,6 +113,28 @@ class ProviderRouter:
             reasons.append("already failed in this step")
         return f"{p}: {', '.join(reasons) or 'unavailable'}"
 
+    def next_reset(
+        self,
+        assignment: AgentAssignment,
+        required: set[str] | None,
+        access: str,
+        exclude: set[str] | None = None,
+        override: str | None = None,
+    ) -> datetime | None:
+        """When the step could run again if it only waits for rate limits: the earliest
+        reset among installed, capable, not-yet-failed providers that are limited."""
+        names = [override] if override else sorted({*assignment.pool(), *assignment.fallbacks()})
+        resets = []
+        for p in names:
+            if p in (exclude or set()) or not installed(p):
+                continue
+            if not self.capable(p, required, access):
+                continue
+            lim = self.limit(p)
+            if lim:
+                resets.append(datetime.fromisoformat(lim["until"]))
+        return min(resets) if resets else None
+
     def usable(self, provider: str) -> bool:
         return installed(provider) and self.limit(provider) is None
 

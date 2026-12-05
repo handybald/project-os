@@ -24,9 +24,9 @@ from projectos import __version__
 from projectos.core.event_bus import EventBus
 from projectos.core.orchestrator import Orchestrator
 from projectos.daemon import ipc
-from projectos.exceptions import DaemonError, ProjectOSError
+from projectos.exceptions import ConfigError, DaemonError, ProjectOSError
 from projectos.models.event import Event
-from projectos.models.run import RunStatus
+from projectos.models.run import Checkpoint, RunStatus
 from projectos.security import redact
 from projectos.services.workspace_service import App
 
@@ -54,6 +54,11 @@ class Daemon:
         self.telegram_transport = telegram_transport
         self._server: asyncio.AbstractServer | None = None
         self._telegram: Any = None
+        # Installed-code fingerprint: after an update the daemon drains and restarts itself
+        # so it never runs (or validates configs with) stale code.
+        self._code = code_fingerprint()
+        self.reload_pending = False
+        self.reexec = False
 
     # ------------------------------------------------------------ lifecycle
     async def run(self) -> None:
@@ -86,6 +91,13 @@ class Daemon:
             await self._loop()
         finally:
             await self._shutdown()
+        if self.reexec:
+            # Same process id/environment, fresh code (launchd/systemd see no exit).
+            log.warning("restarting with the updated Project OS code")
+            argv = [sys.executable, "-m", "projectos", "daemon", "start", "--foreground"]
+            if not self.enable_telegram:
+                argv.append("--no-telegram")
+            os.execv(sys.executable, argv)  # noqa: S606 — argv list, no shell
 
     async def _start_telegram(self) -> None:
         try:
@@ -112,8 +124,16 @@ class Daemon:
     async def _loop(self) -> None:
         while not self.stopping.is_set():
             self._reap()
-            self._autopilot()
-            self._schedule()
+            self._check_code()
+            if self.reload_pending:
+                if not self.active:
+                    self.reexec = True
+                    self.stopping.set()
+                    break
+            else:
+                self._auto_resume()
+                self._autopilot()
+                self._schedule()
             if self._telegram is not None:
                 with contextlib.suppress(Exception):
                     await self._telegram.deliver_notifications()
@@ -160,6 +180,27 @@ class Daemon:
         fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
         os.close(self._lock_fd)
 
+    def _check_code(self, every: float = 15.0) -> None:
+        now = time.monotonic()
+        if self.reload_pending or now - getattr(self, "_code_at", 0.0) < every:
+            return
+        self._code_at = now
+        current = code_fingerprint()
+        if current != self._code:
+            self.reload_pending = True
+            log.warning(
+                "Project OS code changed; starting no new runs and restarting once %d active "
+                "run(s) finish",
+                len(self.active),
+            )
+            self.events.publish(
+                Event(
+                    type="host.started",
+                    message="Project OS was updated; the daemon restarts with the new code "
+                    + (f"after {len(self.active)} active run(s)" if self.active else "now"),
+                )
+            )
+
     # ------------------------------------------------------------ scheduling
     def _autopilot(self, every: float = 30.0) -> None:
         """Queue the next eligible task of autopilot projects (services/autopilot_service)."""
@@ -174,6 +215,21 @@ class Daemon:
                 log.info("autopilot queued %s", rid)
         except Exception as exc:  # never let autopilot stop the daemon
             log.error("autopilot tick failed: %r", exc)
+
+    def _auto_resume(self, every: float = 30.0) -> None:
+        """Requeue runs paused for a provider rate limit once the limit has reset."""
+        now = time.monotonic()
+        if now - getattr(self, "_resume_at", 0.0) < every:
+            return
+        self._resume_at = now
+        from datetime import UTC, datetime
+
+        for run in self.app.store.list_runs(statuses=[RunStatus.PAUSED.value], limit=500):
+            with contextlib.suppress(Exception):
+                cp = Checkpoint.model_validate_json(run["checkpoint"])
+                if cp.resume_at and datetime.fromisoformat(cp.resume_at) <= datetime.now(UTC):
+                    self.orch.request_resume(run["id"], actor="daemon")
+                    log.info("resumed %s after its provider limit reset", run["id"])
 
     def _reap(self) -> None:
         for rid, (_p, task, _ev) in list(self.active.items()):
@@ -208,6 +264,21 @@ class Daemon:
     async def _execute(self, run_id: str, cancel: asyncio.Event) -> RunStatus:
         try:
             return await self.orch.execute(run_id, cancel)
+        except ConfigError as exc:
+            # The run can never start as configured: block it with the reason (notified),
+            # instead of leaving it queued and retrying silently.
+            log.warning("run %s not started: %s", run_id, exc)
+            run = self.app.store.get_run(run_id)
+            if run["status"] == RunStatus.QUEUED.value:
+                state = Checkpoint.model_validate_json(run["checkpoint"]).state
+                with contextlib.suppress(ProjectOSError):
+                    self.orch._finish(
+                        run_id,
+                        RunStatus.BLOCKED,
+                        f"not started: {str(exc)[:1200]}\nFix it, then "
+                        f"`pos resume {run_id} --from {state}`",
+                    )
+            return RunStatus(self.app.store.get_run(run_id)["status"])
         except ProjectOSError as exc:
             log.warning("run %s not executed: %s", run_id, exc)
             return RunStatus(self.app.store.get_run(run_id)["status"])
@@ -258,6 +329,21 @@ class Daemon:
             "telegram": "running" if self._telegram is not None else "disabled",
             "workspace": str(self.app.workspace_root),
         }
+
+
+def code_fingerprint() -> tuple[int, int]:
+    """(file count, newest mtime in ns) of the installed projectos package: changes when the
+    code is updated (editable install, reinstall, git pull)."""
+    import projectos
+
+    root = Path(projectos.__file__).parent
+    newest, count = 0, 0
+    for f in root.rglob("*"):
+        if f.suffix in (".py", ".yaml", ".j2") and "__pycache__" not in f.parts:
+            with contextlib.suppress(OSError):
+                newest = max(newest, f.stat().st_mtime_ns)
+                count += 1
+    return count, newest
 
 
 # ---------------------------------------------------------------- service files

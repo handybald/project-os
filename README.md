@@ -165,6 +165,16 @@ can be derived, verification is reported **incomplete**, never passed. After con
 checks for a run stopped at evaluation: `pos resume RUN --from verification` (no agent call
 until evaluation).
 
+**Self-recovery (no human needed).**
+- Provider rate limits: the run pauses with the reset time and the daemon continues it when
+  the limit resets (also when every capable provider is limited before a step starts).
+- Project OS updated: the daemon notices, starts no new runs, and restarts itself with the new
+  code once active runs finish — queued runs never meet stale validation rules.
+- A run that cannot start (e.g. invalid project config) is blocked with the reason and a
+  resume command, and you are notified — it never waits silently in the queue.
+- `pos review PROJECT TASK` reviews that task's unmerged branch (detached checkout + its diff),
+  not the base branch.
+
 **Autopilot, tester, merge gate.**
 - `pos autopilot on walletify [--include-backlog] [--max-per-day 4] [--profile tested]`: the
   daemon starts the next eligible task itself (one at a time; `ready` tasks, or backlog too;

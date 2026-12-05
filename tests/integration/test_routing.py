@@ -201,3 +201,18 @@ def test_antigravity_real_output_shapes(tmp_path: Path) -> None:
     assert "--sandbox" in argv and "plan" in argv and stdin is None
     assert argv[-1].startswith("Environment note: shell/terminal commands are NOT available")
     _ = timedelta
+
+
+def test_next_reset_only_when_rate_limits_are_the_only_obstacle(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("projectos.core.routing.installed", lambda p: True)
+    router = ProviderRouter(ctx.app.store)
+    a = AgentAssignment(provider="codex", providers={"codex": 1}, fallback=["antigravity"])
+    need = {"read", "edit", "create", "structured_output", "search"}  # codex only
+    assert router.next_reset(a, need, "write") is None  # nothing limited
+    router.mark_limited("codex", "usage limit; try again at Nov 26th, 2099 1:33 AM")
+    reset = router.next_reset(a, need, "write")
+    assert reset is not None and reset.year == 2099
+    # Without codex nothing capable is merely limited: no reset to wait for.
+    assert router.next_reset(a, need, "write", exclude={"codex"}) is None

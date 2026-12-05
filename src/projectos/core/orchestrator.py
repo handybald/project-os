@@ -76,6 +76,7 @@ from projectos.security import (
 )
 from projectos.services.workspace_service import App, ProjectHandle
 from projectos.storage.markdown import atomic_write
+from projectos.storage.sqlite import iso
 
 log = logging.getLogger(__name__)
 
@@ -458,6 +459,8 @@ class Orchestrator:
         )
         if task_id:
             self._set_task(proj, task_id, TaskStatus.READY, run_id=run_id)
+        if workflow_name == "code-review":
+            self.target_review(run_id)
         self._emit("run.queued", self.store.get_run(run_id), f"{run_id} queued ({workflow_name})")
         return run_id
 
@@ -524,6 +527,13 @@ class Orchestrator:
         status = RunStatus(run["status"])
         if status not in (RunStatus.BLOCKED, RunStatus.FAILED):
             raise ConflictError(f"{run_id} is {status.value}; --from is for blocked/failed runs")
+        if (
+            run["workflow"] == "code-review"
+            and Checkpoint.model_validate_json(run["checkpoint"]).review_target is None
+        ):
+            # Reviews created before review targeting: review the task's branch now.
+            self.target_review(run_id)
+            run = self.store.get_run(run_id)
         cp = Checkpoint.model_validate_json(run["checkpoint"])
         proj, _ = self._ctx(run["project"])
         wf = load_workflow(run["workflow"], proj, self.app.workspace_root)
@@ -677,7 +687,7 @@ class Orchestrator:
                 f"{run_id} is {status.value}; only paused or interrupted runs can be resumed"
             )
         cp = self.store.run_checkpoint(run_id)
-        cp.in_flight = None
+        cp.in_flight, cp.resume_at = None, None
         self.store.update_run(
             run_id,
             status=RunStatus.QUEUED,
@@ -1361,6 +1371,17 @@ class Orchestrator:
                 override=override,
             )
         except NoCapableProvider as exc:
+            reset = router.next_reset(assignment, required, sdef.access, override=override)
+            if reset is not None:
+                # Only rate limits stand in the way: wait for the reset, then continue.
+                cp.state_visits[name] = max(0, cp.state_visits.get(name, 1) - 1)
+                cp.resume_at = iso(reset)
+                return "__paused__", (
+                    f"{name} ({role}): {exc}. Continues automatically at "
+                    f"{reset:%Y-%m-%d %H:%M} UTC when the limit resets (or now with "
+                    f"`pos resume {run['id']} --from {name} --provider {role}=<provider>` "
+                    "after cancelling the pause)"
+                )
             return "__blocked__", (
                 f"{exc}. Recovery: choose a capable provider for this run "
                 f"(`pos resume {run['id']} --from {name} --provider {role}=<provider>`)"
@@ -1370,6 +1391,8 @@ class Orchestrator:
         # manager never plans against files the developer cannot see.
         if sdef.access == "write" or wf.requires_worktree:
             cwd = await self._ensure_worktree(run, proj, pe, cp)
+        elif cp.review_target and cp.worktree and Path(cp.worktree).exists():
+            cwd = Path(cp.worktree)  # the reviewed branch, checked out detached
         else:
             cwd = proj.root
         task = TaskManager(proj).load(run["task_id"]) if run.get("task_id") else None
@@ -1546,8 +1569,19 @@ class Orchestrator:
                     provider=provider_used,
                 )
             cp.state_visits[name] -= 1
+            reset = (
+                router.next_reset(assignment, required, sdef.access)
+                if result.status == ResultStatus.RATE_LIMITED
+                else None
+            )
+            if reset is not None:
+                cp.resume_at = iso(reset)
             hint = (
-                f"wait for the limit to reset, or set a fallback (`pos workspace configure "
+                f"continues automatically at {reset:%Y-%m-%d %H:%M} UTC when the limit "
+                f"resets (or `pos resume {run['id']}` earlier; a fallback: `pos workspace "
+                f"configure --fallback {role}=<provider>`)"
+                if reset is not None
+                else f"wait for the limit to reset, or set a fallback (`pos workspace configure "
                 f"--fallback {role}=<provider>`), then `pos resume {run['id']}`"
                 if result.status == ResultStatus.RATE_LIMITED
                 else f"log in with the {provider_used} CLI, then `pos resume {run['id']}`"
@@ -1855,6 +1889,63 @@ class Orchestrator:
                     )
                 return str(stored["status"]), str(stored.get("summary", ""))
         return None
+
+    _REVIEW_OF = re.compile(r"^Independent review of ([A-Z][A-Z0-9]{1,7}-\d+)\s*$")
+
+    def target_review(self, run_id: str) -> dict[str, Any] | None:
+        """A review of a task ("Independent review of WAL-027") reviews that task's latest
+        unmerged branch: a detached checkout of its tip, with the diff against its base.
+        Without one (merged or never run), the review reads the current base as before."""
+        run = self.store.get_run(run_id)
+        m = self._REVIEW_OF.match(run.get("objective") or "")
+        if not m:
+            return None
+        proj, _ = self._ctx(run["project"])
+        cp = Checkpoint.model_validate_json(run["checkpoint"])
+        reviewed = m.group(1)
+        base = self._target_branch(proj)
+        for r in self.store.list_runs(project=proj.id, limit=500):
+            if r["task_id"] != reviewed or r["id"] == run_id:
+                continue
+            rcp = Checkpoint.model_validate_json(r["checkpoint"])
+            info = rcp.last_results.get("__integration__", {})
+            if not (rcp.branch and rcp.base_commit and git.branch_exists(proj.root, rcp.branch)):
+                continue
+            head = git.rev(proj.root, rcp.branch)
+            if head == rcp.base_commit or self._merged(proj.root, head, base):
+                continue  # nothing on it, or already merged: review the base instead
+            wt = self.app.paths.worktrees_dir / proj.id / f"{run_id}-review"
+            if cp.worktree and Path(cp.worktree).exists():
+                git.remove_worktree(proj.root, Path(cp.worktree), force=True)
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            git.git(proj.root, "worktree", "add", "--detach", str(wt), head)
+            target = {
+                "task": reviewed,
+                "run_id": r["id"],
+                "branch": rcp.branch,
+                "base_commit": rcp.base_commit,
+                "head": head,
+                "verified_head": info.get("head"),
+            }
+            cp.review_target, cp.worktree, cp.base_commit = target, str(wt), rcp.base_commit
+            self.store.update_run(run_id, checkpoint=cp)
+            self.store.audit(
+                actor="engine",
+                channel="engine",
+                action="review.target",
+                target=run_id,
+                allowed=True,
+                detail=target,
+            )
+            return target
+        return None
+
+    @staticmethod
+    def _merged(root: Path, commit: str, base: str) -> bool:
+        res = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", commit, base], cwd=root, capture_output=True
+        )
+        return res.returncode == 0
 
     def _restore_worktree(self, run_id: str, proj: ProjectHandle, cp: Checkpoint) -> str:
         """The run's worktree was removed (e.g. by `pos cleanup`). Committed work lives on the
