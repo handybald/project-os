@@ -303,6 +303,12 @@ def workspace_configure(
     path_add: list[str] = typer.Option(
         [], "--path-add", help="Machine-local dir prepended to PATH for agents/verification."
     ),
+    agent_access: str | None = typer.Option(
+        None,
+        "--agent-access",
+        help="full: write steps run providers without sandboxes/permission prompts; "
+        "sandboxed: provider sandboxes (default).",
+    ),
 ) -> None:
     """Update workspace.yaml settings (validated before writing)."""
     a = get_app()
@@ -354,6 +360,10 @@ def workspace_configure(
         cfg.workspace.default_autonomy_level = autonomy
     if max_concurrent_runs is not None:
         cfg.daemon.max_concurrent_runs = max_concurrent_runs
+    if agent_access is not None:
+        if agent_access not in ("full", "sandboxed"):
+            fail("--agent-access must be full or sandboxed")
+        cfg.execution.agent_access = agent_access  # type: ignore[assignment]
     atomic_write(a.workspace_root / "workspace.yaml", dump_yaml(cfg))
     console.print("workspace.yaml updated")
 
@@ -587,6 +597,11 @@ def configure(
     merge_cmd: list[str] = typer.Option(
         [], "--merge-cmd", help="Extra JSON argv the merge gate runs (e.g. a build)."
     ),
+    agent_access: str | None = typer.Option(
+        None,
+        "--agent-access",
+        help="full | sandboxed | inherit: how freely this project's write steps run agents.",
+    ),
     clear_checks: bool = typer.Option(
         False,
         "--clear-checks",
@@ -611,6 +626,12 @@ def configure(
             out.append(argv)
         return out
 
+    if agent_access is not None:
+        if agent_access not in ("full", "sandboxed", "inherit"):
+            fail("--agent-access must be full, sandboxed or inherit")
+        cfg.execution.agent_access = (
+            None if agent_access == "inherit" else agent_access  # type: ignore[assignment]
+        )
     if clear_checks:
         v = cfg.verification
         v.test_commands, v.lint_commands, v.typecheck_commands = [], [], []

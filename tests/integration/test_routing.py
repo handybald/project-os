@@ -216,3 +216,26 @@ def test_next_reset_only_when_rate_limits_are_the_only_obstacle(
     assert reset is not None and reset.year == 2099
     # Without codex nothing capable is merely limited: no reset to wait for.
     assert router.next_reset(a, need, "write", exclude={"codex"}) is None
+
+
+async def test_full_agent_access_routes_without_capability_gates(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from projectos.config import effective_execution
+
+    seen: list[dict[str, object]] = []
+    real = get_adapter("mock").__class__.invoke
+
+    async def spy(self, req, cancel=None):  # type: ignore[no-untyped-def]
+        seen.append({"access": req.access, "full": req.options.get("full_access")})
+        return await real(self, req, cancel)
+
+    monkeypatch.setattr(get_adapter("mock").__class__, "invoke", spy)
+    ctx.set_execution(agent_access="full")
+    assert effective_execution(ctx.app.workspace, ctx.project.config).agent_access == "full"
+    ctx.scenario({"implementation": [{"status": "success", "write_files": {"a.py": "x=1\n"}}]})
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Do it")
+    assert await orch.execute(rid) == RunStatus.AWAITING_APPROVAL
+    assert {"access": "write", "full": True} in seen
+    assert all(not s["full"] for s in seen if s["access"] == "read")

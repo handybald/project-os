@@ -212,6 +212,14 @@ denies shell), the same step continues on another authorized, capable provider â
 worktree, plan and decisions, no Manager call; if none exists the run blocks with the exact
 recovery command.
 
+**Agent access.** `pos workspace configure --agent-access full` (or per project:
+`pos configure walletify --agent-access full`) runs write steps without provider sandboxes or
+permission prompts: Codex `danger-full-access`, Claude `--dangerously-skip-permissions`,
+Antigravity's default mode â€” shell, network, installs and git all work, and routing no longer
+needs capability matches. Read-only roles (manager, reviewer) keep read-only modes because they
+run in your own checkout. Project OS itself still never pushes or merges on its own, and still
+checks every change (path policy, secret scan) before committing. Default: `sandboxed`.
+
 **Claude and shell.** By default Claude edits files and runs only the project's verification
 commands. Steps that need shell, git or deletes run Claude Code inside its OS sandbox (passed
 per call with `--settings`; your Claude config is untouched): writes are confined to the

@@ -170,3 +170,38 @@ async def test_mcp_auth_noise_with_other_failure_is_failure_not_auth(
     fake(tmp_path, monkeypatch, f"echo '{TODOIST_NOISE}' >&2\necho 'boom' >&2\nexit 2\n")
     resp = await get_adapter("codex").invoke(req(tmp_path))
     assert resp.result.status == ResultStatus.FAILURE
+
+
+@pytest.mark.parametrize(
+    ("provider", "full_flags", "sandbox_flags"),
+    [
+        ("codex", ["danger-full-access"], ["workspace-write"]),
+        ("claude", ["--dangerously-skip-permissions"], ["acceptEdits"]),
+        ("antigravity", [], ["--sandbox", "accept-edits"]),
+    ],
+)
+def test_full_agent_access_runs_write_steps_unrestricted(
+    tmp_path: Path, provider: str, full_flags: list[str], sandbox_flags: list[str]
+) -> None:
+    def argv(access: str, full: bool) -> list[str]:
+        r = AgentRequest(
+            role="developer",
+            prompt="P",
+            cwd=tmp_path,
+            access=access,  # type: ignore[arg-type]
+            run_dir=tmp_path / "run",
+            options={"full_access": full},
+        )
+        return get_adapter(provider).build(r, f"/bin/{provider}")[0]
+
+    full = argv("write", True)
+    assert all(f in full for f in full_flags)
+    assert not any(f in full for f in sandbox_flags)
+    sandboxed = argv("write", False)
+    assert all(f in sandboxed for f in sandbox_flags)
+    assert not any(f in sandboxed for f in full_flags)
+    # Read-only roles run in the user's own checkout: never unrestricted.
+    read = argv("read", True)
+    assert not any(f in read for f in full_flags)
+    if provider == "antigravity":
+        assert "--sandbox" in read and "Environment note" not in full[-1]

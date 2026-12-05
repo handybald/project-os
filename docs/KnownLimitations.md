@@ -16,6 +16,9 @@ Verified = exercised by the automated test suite. Everything else is stated expl
 - **Isolation**: the git worktree is not a security boundary. Filesystem/network limits for agents
   depend on provider sandboxes. Protected-path enforcement detects changes after a state and
   blocks the run; it does not prevent the write.
+- **`agent_access: full`** removes the agents' own sandboxes for write steps: an agent can then
+  write anywhere your user can, use the network and your git credentials (including `git
+  push`). Project OS's checks run on the result, after the step; they do not prevent actions.
 - **Claude sandboxed shell** (steps needing shell/git/delete): verified on macOS with Claude
   Code 2.1.332 (worktree writes only; `.git`, checkout and home read-only; no network). The
   sandbox can still *read* files outside the worktree (as Codex's can); with no network and the

@@ -11,7 +11,8 @@
   `--print-timeout`. Its JSON output shape is not documented in --help; parsing is defensive and
   the adapter is marked experimental.
 
-None of the adapters ever passes bypass/dangerous permission flags.
+Bypass flags (no sandbox, no permission prompts) are passed only for write steps when the
+owner set `execution.agent_access: full`; otherwise never.
 """
 
 from __future__ import annotations
@@ -150,7 +151,15 @@ def claude_sandbox_settings(cwd: Path, project_root: str | None = None) -> dict[
     }
 
 
-def assert_safe(argv: list[str]) -> None:
+def full_access(req: AgentRequest) -> bool:
+    """Owner opted in (`agent_access: full`) and this is a write step. Read-only roles keep
+    their read-only modes: they run in the user's own checkout."""
+    return req.access == "write" and bool(req.options.get("full_access"))
+
+
+def assert_safe(argv: list[str], *, full: bool = False) -> None:
+    if full:
+        return  # the owner's explicit choice for write steps
     for a in argv[1:]:
         if a in FORBIDDEN_FLAGS:
             raise AssertionError(f"refusing to pass dangerous flag {a}")
@@ -202,7 +211,11 @@ class CodexAdapter(ProviderAdapter):
             exe,
             "exec",
             "--sandbox",
-            "read-only" if req.access == "read" else "workspace-write",
+            "read-only"
+            if req.access == "read"
+            else "danger-full-access"
+            if full_access(req)
+            else "workspace-write",
             "-C",
             str(req.cwd),
             "--json",
@@ -217,7 +230,7 @@ class CodexAdapter(ProviderAdapter):
             argv += ["-m", req.model]
         argv += codex_isolation_args(req.options)
         argv.append("-")
-        assert_safe(argv)
+        assert_safe(argv, full=full_access(req))
         return argv, req.prompt
 
     def normalize(self, req: AgentRequest, proc: ProcessResult) -> AgentResponse:
@@ -298,9 +311,11 @@ class ClaudeAdapter(ProviderAdapter):
         argv = [exe, "-p", "--output-format", "json", "--permission-prompts", "none"]
         if req.schema:
             argv += ["--json-schema", json.dumps(req.schema)]
-        shell = self.shell_mode(req)
+        shell = self.shell_mode(req) and not full_access(req)
         if req.access == "read":
             argv += ["--permission-mode", "plan"]
+        elif full_access(req):
+            argv += ["--dangerously-skip-permissions"]
         elif shell:
             settings = claude_sandbox_settings(req.cwd, req.options.get("project_root"))
             argv += ["--permission-mode", "acceptEdits", "--settings", json.dumps(settings)]
@@ -322,7 +337,7 @@ class ClaudeAdapter(ProviderAdapter):
         argv += iso
         for d in req.options.get("read_dirs", []) or []:
             argv += ["--add-dir", str(d)]  # current management context snapshot
-        assert_safe(argv)
+        assert_safe(argv, full=full_access(req))
         return argv, req.prompt
 
     def normalize(self, req: AgentRequest, proc: ProcessResult) -> AgentResponse:
@@ -399,24 +414,22 @@ class AntigravityAdapter(ProviderAdapter):
     )
 
     def build(self, req: AgentRequest, exe: str) -> tuple[list[str], str | None]:
-        argv = [
-            exe,
-            "--output-format",
-            "json",
-            "--sandbox",
-            "--mode",
-            "plan" if req.access == "read" else "accept-edits",
-            "--print-timeout",
-            f"{int(req.timeout)}s",
-        ]
+        full = full_access(req)
+        argv = [exe, "--output-format", "json"]
+        if not full:
+            # Full access: agy's default mode, no sandbox (shell, network, deletes; verified
+            # with agy 1.5.23). Otherwise plan / accept-edits in its sandbox (no shell).
+            argv += ["--sandbox", "--mode", "plan" if req.access == "read" else "accept-edits"]
+        argv += ["--print-timeout", f"{int(req.timeout)}s"]
         if req.schema:
             argv += ["--json-schema", json.dumps(req.schema)]
         if req.model:
             argv += ["--model", req.model]
         for d in req.options.get("read_dirs", []) or []:
             argv += ["--add-dir", str(d)]  # current management context snapshot
-        argv += ["-p", self.PROMPT_PREFIX + req.prompt]  # argv element; never shell-interpreted
-        assert_safe(argv)
+        prefix = "" if full else self.PROMPT_PREFIX
+        argv += ["-p", prefix + req.prompt]  # argv element; never shell-interpreted
+        assert_safe(argv, full=full)
         return argv, None
 
     def normalize(self, req: AgentRequest, proc: ProcessResult) -> AgentResponse:

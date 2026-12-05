@@ -81,6 +81,9 @@ class ExecutionSettings(Strict):
     allow_push: bool = False
     auto_merge: bool = False
     max_output_bytes: int = Field(default=5_000_000, ge=10_000)
+    # "full": write steps run the provider CLIs without their sandboxes or permission prompts
+    # (shell, network, git, installs all allowed). "sandboxed": provider sandboxes as verified.
+    agent_access: Literal["sandboxed", "full"] = "sandboxed"
 
 
 class ExecutionOverrides(Strict):
@@ -96,6 +99,7 @@ class ExecutionOverrides(Strict):
     allow_local_commits: bool | None = None
     allow_push: bool | None = None
     auto_merge: bool | None = None
+    agent_access: Literal["sandboxed", "full"] | None = None
 
 
 class DaemonSettings(Strict):
@@ -462,6 +466,9 @@ def effective_execution(ws: WorkspaceConfig, proj: ProjectConfig | None) -> Exec
     # Local commits only touch the isolated run branch, so the project may opt in.
     if o.allow_local_commits is not None:
         out.allow_local_commits = o.allow_local_commits
+    # The owner chooses how much the agents may do, per workspace or per project.
+    if o.agent_access is not None:
+        out.agent_access = o.agent_access
     # Pushing and merging are never enabled by a project alone.
     out.allow_push = base.allow_push and bool(o.allow_push)
     out.auto_merge = False  # Level 3 integration is not implemented; never auto-merge.

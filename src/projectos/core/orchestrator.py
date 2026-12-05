@@ -1360,7 +1360,13 @@ class Orchestrator:
             gated = self._permission_preflight(run, proj, cp, name, task_meta)
             if gated is not None:
                 return gated
-        required = self._required_capabilities(cp, role, sdef.access)
+        full = pe.execution.agent_access == "full" and sdef.access == "write"
+        # Full access: every provider can do everything in a write step; route on the base.
+        required = (
+            capabilities.required_for(sdef.access)
+            if full
+            else self._required_capabilities(cp, role, sdef.access)
+        )
         try:
             provider = router.choose(
                 role,
@@ -1449,6 +1455,7 @@ class Orchestrator:
                 # The step needs a general shell: adapters with a mode for it use it (Claude
                 # Code: its OS sandbox). Without the need they keep the narrower mode.
                 "shell": bool(required & {"shell", "git", "delete"}),
+                "full_access": full,
             },
         )
         before = self._fingerprint(cwd, cp) if sdef.access == "write" else {}
