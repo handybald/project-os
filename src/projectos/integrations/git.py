@@ -212,7 +212,7 @@ def commit_all(
         elif k.get("mode_only") and k.get("head_mode") in ("100644", "100755"):
             flag = "+x" if k["head_mode"] == "100755" else "-x"
             git(worktree, "update-index", f"--chmod={flag}", "--", rel, check=False)
-    if not git(worktree, "diff", "--cached", "--name-only").strip():
+    if not git(worktree, "diff", "--cached", "--name-only").strip() and not merging(worktree):
         return None
     git(
         worktree,
@@ -295,6 +295,96 @@ def merge_conflicts(repo: Path, target: str, branch: str) -> list[str]:
             files.append(ln.strip())
         return files or ["(conflict)"]
     raise GitError(f"merge-tree failed: {proc.stderr.strip()}")
+
+
+# Append-mostly documents many tasks add to: a conflict there means "keep both sides".
+UNION_DOC_PREFIXES = (".projectos/management/Knowledge/",)
+
+
+def union_doc(path: str) -> bool:
+    return path.startswith(UNION_DOC_PREFIXES) and path.endswith(".md")
+
+
+def conflicted_files(worktree: Path) -> list[str]:
+    out = git(worktree, "diff", "--name-only", "--diff-filter=U", check=False)
+    return [f for f in out.splitlines() if f.strip()]
+
+
+def resolve_union_docs(worktree: Path) -> list[str]:
+    """During a conflicted merge, resolve Knowledge documents by keeping both sides (git's
+    union merge) and stage them. Returns the paths still in conflict."""
+    import tempfile
+
+    remaining = []
+    for rel in conflicted_files(worktree):
+        if not union_doc(rel):
+            remaining.append(rel)
+            continue
+        with tempfile.TemporaryDirectory(prefix="pos-union-") as tmp:
+            stages = []
+            for n in (2, 1, 3):  # ours, base, theirs (base empty when both added the file)
+                f = Path(tmp) / f"stage{n}"
+                f.write_text(git(worktree, "show", f":{n}:{rel}", check=False))
+                stages.append(str(f))
+            proc = subprocess.run(
+                ["git", "merge-file", "-p", "--union", *stages],
+                cwd=worktree,
+                capture_output=True,
+                text=True,
+                env=_env(),
+                timeout=60,
+            )
+            if proc.returncode < 0 or proc.returncode > 127:
+                remaining.append(rel)
+                continue
+        (worktree / rel).write_text(proc.stdout)
+        git(worktree, "add", "--", rel)
+    return remaining
+
+
+def merge_in(worktree: Path, ref: str, message: str) -> list[str]:
+    """Merge `ref` into the worktree's branch as Project OS. Knowledge-doc conflicts are
+    resolved by union; when nothing else conflicts the merge is committed and [] returned.
+    Otherwise the merge stays in progress (conflict markers in the files) and the paths
+    still in conflict are returned."""
+    ident = ["-c", "user.name=Project OS", "-c", "user.email=projectos@localhost"]
+    proc = subprocess.run(
+        ["git", *ident, "merge", "--no-ff", "--no-commit", ref],
+        cwd=worktree,
+        capture_output=True,
+        text=True,
+        env=_env(),
+        timeout=300,
+    )
+    if proc.returncode != 0 and not conflicted_files(worktree):
+        raise GitError(f"merge of {ref} failed: {(proc.stderr or proc.stdout).strip()[:500]}")
+    remaining = resolve_union_docs(worktree)
+    if remaining:
+        return remaining
+    if git(worktree, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).strip():
+        git(worktree, *ident, "commit", "-q", "--no-edit", "-m", message)
+    return []
+
+
+def merging(worktree: Path) -> bool:
+    return bool(git(worktree, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).strip())
+
+
+_MARKER = re.compile(r"^(<<<<<<< |>>>>>>> |=======$)", re.MULTILINE)
+
+
+def conflict_markers(worktree: Path, files: list[str]) -> list[str]:
+    """Files that still contain merge conflict markers."""
+    out = []
+    for rel in files:
+        f = worktree / rel
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
+        except OSError:
+            continue
+        if re.search(r"^<<<<<<< ", text, re.MULTILINE) and _MARKER.search(text):
+            out.append(rel)
+    return out
 
 
 def rev(repo: Path, ref: str) -> str:

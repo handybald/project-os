@@ -677,14 +677,38 @@ class TelegramCore:
                     f"pos merge {args[0]}"
                 )
             ]
-        msg = await asyncio.to_thread(
-            integ.merge,
-            self.app,
-            args[0],
-            actor=f"tg:{ident.user_id}",
-            channel="telegram",
-            finish=False,
-        )
+        try:
+            msg = await asyncio.to_thread(
+                integ.merge,
+                self.app,
+                args[0],
+                actor=f"tg:{ident.user_id}",
+                channel="telegram",
+                finish=False,
+            )
+        except integ.NeedsSync as exc:
+            if not self.settings.allow_remote_execution:
+                raise
+            from projectos.services import revision_service
+
+            rid = await asyncio.to_thread(
+                revision_service.revise,
+                self.app,
+                args[0].upper(),
+                "",
+                actor=f"tg:{ident.user_id}",
+                channel="telegram",
+                sync=True,
+            )
+            self.wake()
+            return [
+                Reply(
+                    f"🔀 {args[0]} conflicts with the current base in "
+                    f"{', '.join(exc.files[:6])}. Started {rid}: Project OS merged the base into "
+                    "its branch; the Developer resolves only those conflicts, then you approve "
+                    "again."
+                )
+            ]
         self.wake()
         return [Reply(f"✅ {msg}")]
 

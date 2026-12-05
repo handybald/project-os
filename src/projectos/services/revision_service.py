@@ -184,10 +184,18 @@ def revise(
     channel: str = "cli",
     mode: str = "auto",
     replaces_task: str | None = None,
+    sync: bool = False,
 ) -> str:
-    """Queue a revision run of an existing implementation. Returns the new run id."""
+    """Queue a revision run of an existing implementation. Returns the new run id.
+
+    `sync`: bring the branch up to date with the target first. Project OS merges the target
+    into the branch itself (Knowledge-doc conflicts keep both sides). Without remaining
+    conflicts the revision starts at verification (no agent call); otherwise the Developer
+    only resolves the conflict markers it is given."""
     feedback = feedback.strip()
-    if not feedback:
+    if sync:
+        mode = "direct"
+    elif not feedback:
         raise ValidationError("describe the correction you want")
     t = resolve(app, ref)
     check(app, t)
@@ -228,6 +236,40 @@ def revise(
         {},
     )
     commits = git.git(wt, "log", "--oneline", f"{cp.base_commit}..HEAD", check=False)
+    base_commit, start, synced = cp.base_commit, wf.initial_state, None
+    if sync:
+        from projectos.services.integration_service import target_branch
+
+        target = target_branch(proj)
+        if git.merging(wt):
+            raise ConflictError(f"{wt} already has a merge in progress; finish or abort it first")
+        if not git.is_clean(wt):
+            # The verified, not yet committed implementation goes on the branch first.
+            git.commit_all(
+                wt,
+                f"{run.get('task_id') or run['id']}: {run['objective'][:60]}"
+                f"\n\nPrepared by Project OS run {run['id']}.",
+                keep=external,
+            )
+        tip = git.rev(proj.root, target)
+        remaining = git.merge_in(
+            wt, target, f"Merge {target} into {cp.branch}\n\nProject OS sync of {run['id']}."
+        )
+        # From now on the run's own changes are measured against the target it was synced to.
+        base_commit = tip
+        synced = {"target": target, "tip": tip, "conflicts": remaining}
+        if remaining:
+            feedback = (
+                f"Project OS merged the current {target} into this branch to bring it up to "
+                f"date. These files have merge conflict markers: {', '.join(remaining)}. "
+                "Resolve every conflict (keep both sides' intent: this task's change applied "
+                f"on top of {target}'s current code), remove all markers, and make the tests "
+                "pass. Change nothing else; do not run git merge, rebase or commit."
+                + (f"\nHuman note: {feedback}" if feedback else "")
+            )
+        else:
+            feedback = feedback or f"Branch brought up to date with {target}; re-verify."
+            start = "verification" if "verification" in wf.states else start
     revision = {
         "of": run["id"],
         "root": root,
@@ -245,12 +287,13 @@ def revise(
         },
         "reattached_worktree": reattached,
         "replaces_task": replaces_task,
+        "sync": synced,
     }
     new_cp = Checkpoint(
-        state=wf.initial_state,
+        state=start,
         worktree=str(wt),
         branch=cp.branch,
-        base_commit=cp.base_commit,
+        base_commit=base_commit,
         providers=dict(cp.providers),  # same providers where still usable (affinity)
         revision=revision,
     )

@@ -1321,7 +1321,12 @@ def decide(
     a = get_app()
     d = Orchestrator(a).decisions.get(decision_id)
     if d.kind == "approval" and d.run_id and option == "merge":
-        console.print(integ.merge(a, d.run_id, actor=_actor()))
+        try:
+            console.print(integ.merge(a, d.run_id, actor=_actor()))
+        except integ.NeedsSync as exc:
+            console.print(escape(str(exc)))
+            console.print("Starting the update now (no merge happened).")
+            _sync(d.run_id, "", detach=True)
         return
     if d.kind == "approval" and d.run_id and option == "reject":
         console.print(integ.reject(a, d.run_id, actor=_actor(), note=note))
@@ -1425,7 +1430,50 @@ def merge(run_id: str) -> None:
     after verification."""
     from projectos.services import integration_service as integ
 
-    console.print(integ.merge(get_app(), run_id, actor=_actor()))
+    try:
+        console.print(integ.merge(get_app(), run_id, actor=_actor()))
+    except integ.NeedsSync as exc:
+        console.print(escape(str(exc)))
+        console.print("Starting the sync now (no merge happened).")
+        _sync(run_id.upper(), "", detach=True)
+
+
+def _sync(run_id: str, note: str, detach: bool) -> None:
+    from projectos.services import revision_service
+
+    a = get_app()
+    rid = revision_service.revise(a, run_id, note, actor=_actor(), channel="cli", sync=True)
+    cp = Checkpoint.model_validate_json(a.store.get_run(rid)["checkpoint"])
+    info = (cp.revision or {}).get("sync") or {}
+    if info.get("conflicts"):
+        console.print(
+            f"{rid}: merged {info['target']} into {cp.branch}; the Developer resolves "
+            f"{', '.join(info['conflicts'])}",
+            markup=False,
+        )
+    else:
+        console.print(
+            f"{rid}: merged {info.get('target')} into {cp.branch} without code conflicts; "
+            "re-verifying (no agent call)",
+            markup=False,
+        )
+    mode_, _ = run_service.dispatch(a, rid, detach=detach, orch=Orchestrator(a))
+    if mode_ == "daemon":
+        console.print(f"Submitted to the daemon. You approve again when {rid} is verified.")
+    elif mode_ != "queued":
+        _print_outcome(a, rid)
+
+
+@app.command("update")
+def update_branch(
+    run_id: str = typer.Argument(..., help="Run whose branch is behind the target branch."),
+    note: str = typer.Argument("", help="Optional extra instruction for the Developer."),
+    detach: bool = typer.Option(False, "--detach"),
+) -> None:
+    """Bring a run's branch up to date with the target branch. Project OS merges it in itself
+    (Knowledge-doc conflicts keep both sides); with no code conflicts it only re-verifies,
+    otherwise the Developer resolves just the conflicting files. Ends at a new approval."""
+    _sync(run_id.upper(), note, detach)
 
 
 @app.command()

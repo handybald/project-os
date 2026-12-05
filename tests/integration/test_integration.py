@@ -340,3 +340,68 @@ def test_branch_changed_after_cleanup_is_not_merged(ctx: Ctx) -> None:
     git(ctx.repo, "worktree", "remove", "--force", str(wt))
     with pytest.raises(ConflictError, match="not the commit Project OS verified"):
         integ.merge(ctx.app, rid, actor="t")
+
+
+def commit_on_main(ctx: Ctx, files: dict[str, str], msg: str = "main moved") -> None:
+    for rel, text in files.items():
+        (ctx.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ctx.repo / rel).write_text(text)
+    git(ctx.repo, "add", *files)
+    git(ctx.repo, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-qm", msg)
+
+
+KDOC = ".projectos/management/Knowledge/Testing.md"
+
+
+def test_knowledge_doc_conflicts_merge_by_keeping_both_sides(ctx: Ctx) -> None:
+    commit_on_main(ctx, {KDOC: "# Testing\n"}, "doc")
+    rid = finished_run(ctx, {"greet.py": GOOD, KDOC: "# Testing\n\n## Pytest\nUse pytest.\n"})
+    commit_on_main(ctx, {KDOC: "# Testing\n\n## Python 3.12\nBaseline is 3.12.\n"})
+    msg = integ.merge(ctx.app, rid, actor="t")
+    assert "merged" in msg and "keeping both sides" in msg
+    text = (ctx.repo / KDOC).read_text()
+    assert "Use pytest." in text and "Baseline is 3.12." in text and "<<<<<<<" not in text
+
+
+def test_code_conflict_updates_the_branch_and_developer_resolves_only_that(ctx: Ctx) -> None:
+    from projectos.services import revision_service
+
+    rid = finished_run(ctx)
+    commit_on_main(ctx, {"greet.py": "def greet():\n    return 'hi'\n", "other.py": "y = 2\n"})
+    head = git(ctx.repo, "rev-parse", "HEAD")
+    with pytest.raises(integ.NeedsSync, match=r"greet\.py.*pos update"):
+        integ.merge(ctx.app, rid, actor="t")
+    assert git(ctx.repo, "rev-parse", "HEAD") == head  # nothing merged
+    resolved = "def greet():\n    return 'hello'  # resolved\n"
+    ctx.scenario({"implementation": [{"status": "success", "write_files": {"greet.py": resolved}}]})
+    new = revision_service.revise(ctx.app, rid, "", actor="t", sync=True)
+    cp = ctx.app.store.run_checkpoint(new)
+    assert cp.revision and cp.revision["sync"]["conflicts"] == ["greet.py"]
+    assert "conflict markers" in cp.revision["feedback"]
+    orch = Orchestrator(ctx.app)
+    assert asyncio.run(orch.execute(new)) == RunStatus.AWAITING_APPROVAL
+    # Only the task's change is reported against the synced base; main's other.py is not.
+    assert integ.changes(ctx.app, new).files == ["greet.py"]
+    assert "merged" in integ.merge(ctx.app, new, actor="t")
+    assert (ctx.repo / "greet.py").read_text() == resolved
+    assert (ctx.repo / "other.py").exists()
+
+
+def test_update_without_code_conflicts_reverifies_without_an_agent(ctx: Ctx) -> None:
+    from projectos.services import revision_service
+
+    rid = finished_run(ctx)
+    commit_on_main(ctx, {"other.py": "y = 2\n"})
+    new = revision_service.revise(ctx.app, rid, "", actor="t", sync=True)
+    assert ctx.app.store.run_checkpoint(new).state == "verification"
+    orch = Orchestrator(ctx.app)
+    assert asyncio.run(orch.execute(new)) == RunStatus.AWAITING_APPROVAL
+    assert not ctx.app.store.invocations(new)  # no agent call
+    assert "merged" in integ.merge(ctx.app, new, actor="t")
+
+
+def test_review_run_approval_with_merge_has_nothing_to_merge(ctx: Ctx) -> None:
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "code-review", objective="Independent review of the repo")
+    assert asyncio.run(orch.execute(rid)) == RunStatus.AWAITING_APPROVAL
+    assert "nothing to merge" in integ.merge(ctx.app, rid, actor="t")

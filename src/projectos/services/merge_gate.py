@@ -157,7 +157,9 @@ def run(
         try:
             git.git(tmp, "merge", "--no-ff", "--no-commit", branch, timeout=300)
         except GitError as exc:
-            raise ConflictError(f"merge gate: {branch} does not merge cleanly: {exc}") from exc
+            # Same rule as the real merge: Knowledge documents keep both sides.
+            if not git.conflicted_files(tmp) or git.resolve_union_docs(tmp):
+                raise ConflictError(f"merge gate: {branch} does not merge cleanly: {exc}") from exc
         Orchestrator._install_worktree_files(proj, tmp)
         steps = _steps(proj, tmp)
         if not steps:

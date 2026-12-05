@@ -119,11 +119,26 @@ def diff(app: App, run_id: str) -> str:
     return git.diff(Path(cp.worktree), cp.base_commit, max_bytes=500_000)
 
 
+class NeedsSync(ConflictError):
+    """The run branch conflicts with the target in code: `sync` resolves it."""
+
+    def __init__(self, message: str, files: list[str]) -> None:
+        super().__init__(message)
+        self.files = files
+
+
 def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bool = True) -> str:
     """Merge the run branch into its target branch after all safety checks."""
     run, cp, proj = _run(app, run_id)
     orch = Orchestrator(app)
     if not cp.branch or not cp.base_commit:
+        if RunStatus(run["status"]) == RunStatus.AWAITING_APPROVAL and cp.pending_decision_id:
+            gate = orch.decisions.get(cp.pending_decision_id)
+            option = "merge" if gate.option("merge") else "approve"
+            orch.resolve_decision(cp.pending_decision_id, option, actor=actor, channel=channel)
+            if finish:
+                _finish_run(app, run_id, orch)
+            return f"{run_id} approved; a {run['workflow']} run changes no code, nothing to merge"
         raise ValidationError(f"{run_id} has no run branch to merge")
     if cp.superseded_by:
         raise ConflictError(
@@ -252,9 +267,14 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
         _mark(app, proj, run, "merged")
         return f"{branch} is already merged into {target}"
     conflicts = git.merge_conflicts(root, target, branch)
-    if conflicts:
-        raise ConflictError(
-            f"merging {branch} into {target} would conflict: " + ", ".join(conflicts[:10])
+    code_conflicts = [f for f in conflicts if not git.union_doc(f)]
+    if code_conflicts:
+        raise NeedsSync(
+            f"merging {branch} into {target} would conflict in code: "
+            + ", ".join(code_conflicts[:10])
+            + f". `pos update {run_id}` brings the branch up to date: Project OS merges {target} "
+            "in, the Developer resolves only the conflicting code, then you approve again.",
+            code_conflicts,
         )
     gate_note = ""
     if proj.config.quality.merge_gate:
@@ -276,7 +296,14 @@ def merge(app: App, run_id: str, *, actor: str, channel: str = "cli", finish: bo
         dest.parent.mkdir(parents=True, exist_ok=True)
         (root / f).replace(dest)
     try:
-        git.git(root, "merge", "--no-ff", "--no-edit", "-m", msg, branch, timeout=300)
+        try:
+            git.git(root, "merge", "--no-ff", "--no-edit", "-m", msg, branch, timeout=300)
+        except GitError:
+            # Knowledge documents both sides added to: keep both (union), then commit.
+            if not git.conflicted_files(root) or git.resolve_union_docs(root):
+                raise
+            git.git(root, "commit", "-q", "--no-edit", "-m", msg)
+            gate_note += "; Knowledge-doc conflicts resolved by keeping both sides"
     except GitError as exc:
         with contextlib.suppress(GitError):
             git.git(root, "merge", "--abort")

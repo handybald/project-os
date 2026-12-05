@@ -2919,6 +2919,15 @@ class Orchestrator:
         if cp.worktree and cp.base_commit:
             wt = Path(cp.worktree)
             info["changed_files"] = git.changed_files(wt, cp.base_commit)
+            if git.merging(wt):
+                left = git.conflict_markers(wt, info["changed_files"])
+                if left:
+                    return "__blocked__", (
+                        "merge conflict markers are still in: "
+                        + ", ".join(left[:10])
+                        + f". Resolve them in {wt}, then "
+                        f"`pos resume {run['id']} --from integration`"
+                    )
             if info["changed_files"]:
                 diff_text = git.diff(wt, cp.base_commit, max_bytes=2_000_000)
                 # Only content being added can leak through a commit; removing a line that

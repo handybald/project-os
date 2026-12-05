@@ -172,6 +172,9 @@ until evaluation).
   code once active runs finish — queued runs never meet stale validation rules.
 - A run that cannot start (e.g. invalid project config) is blocked with the reason and a
   resume command, and you are notified — it never waits silently in the queue.
+- Approved work that `main` moved past: conflicts in `.projectos/management/Knowledge/*.md`
+  merge by keeping both sides; code conflicts start `pos update RUN` automatically (Project OS
+  merges `main` into the branch, the Developer resolves only those files, you approve again).
 - `pos review PROJECT TASK` reviews that task's unmerged branch (detached checkout + its diff),
   not the base branch.
 
