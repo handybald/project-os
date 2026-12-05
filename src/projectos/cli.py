@@ -1053,14 +1053,60 @@ def ask(
         raise typer.Exit(1)
 
 
+def _needs_attention(a: Any, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Runs still worth looking at: active or awaiting a human, plus stopped runs (blocked,
+    failed, interrupted) that are the latest attempt of a task that is not done."""
+    from projectos.core.task_manager import TaskManager
+
+    latest: dict[tuple[str, str], str] = {}
+    for r in rows:  # newest first
+        if r.get("task_id"):
+            latest.setdefault((r["project"], r["task_id"]), r["id"])
+    done: dict[str, set[str]] = {}
+
+    def task_closed(project: str, task_id: str) -> bool:
+        if project not in done:
+            try:
+                done[project] = {
+                    t.meta.id
+                    for t in TaskManager(a.project(project)).all()
+                    if t.meta.status.value in ("done", "cancelled")
+                }
+            except Exception:  # an unreadable project still lists its runs
+                done[project] = set()
+        return task_id in done[project]
+
+    out = []
+    for r in rows:
+        if r["status"] in ("completed", "cancelled"):
+            continue
+        if r["status"] in ("blocked", "failed") and r.get("task_id"):
+            key = (r["project"], r["task_id"])
+            if latest.get(key) != r["id"] or task_closed(*key):
+                continue  # superseded by a newer run, or the task is finished
+        out.append(r)
+    return out
+
+
 @app.command()
 def runs(
     project: str | None = typer.Option(None, "--project"),
     limit: int = typer.Option(20),
+    show_all: bool = typer.Option(
+        False, "--all", help="Full history, including completed, cancelled and superseded runs."
+    ),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """List recent runs."""
-    rows = get_app().store.list_runs(project=project, limit=limit)
+    """List runs that need attention (active, awaiting you, or stopped). --all: full history."""
+    a = get_app()
+    if show_all:
+        rows = a.store.list_runs(project=project, limit=limit)
+        hidden = 0
+    else:
+        everything = a.store.list_runs(project=project, limit=5000)
+        shown = _needs_attention(a, everything)
+        hidden = len(everything) - len(shown)
+        rows = shown[:limit]
     if as_json:
         out_json(
             [
@@ -1094,6 +1140,8 @@ def runs(
             escape((r.get("error") or "")[:60]),
         )
     console.print(t)
+    if hidden:
+        console.print(f"[dim]{hidden} finished or superseded runs hidden — pos runs --all[/dim]")
 
 
 def run_status(run_id: str, as_json: bool = False) -> None:

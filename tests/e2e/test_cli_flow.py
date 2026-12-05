@@ -78,7 +78,7 @@ def test_readme_demo_flow(pos, tmp_path: Path) -> None:  # type: ignore[no-untyp
     assert tasks[0]["status"] == "done"
     pos("sync")
     assert "Demo feature" in (ws / "Projects" / "demo" / "Dashboard.md").read_text()
-    runs = json.loads(pos("runs", "--json"))
+    runs = json.loads(pos("runs", "--all", "--json"))
     assert runs[0]["status"] == "completed"
     assert "decision_gate --resolved--> architecture" in pos("logs", runs[0]["id"])
     pos("run", "status", runs[0]["id"])
