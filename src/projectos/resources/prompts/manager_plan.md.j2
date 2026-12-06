@@ -21,7 +21,8 @@
 - When the change introduces a separately built part of the repository (its own
   package.json/pubspec.yaml/pyproject.toml/go.mod/Cargo.toml outside the root) that has no
   configured checks, propose them in `verification_components` (argv arrays per phase; network
-  `prepare` only if dependency installation needs it; npm installs with `--ignore-scripts`).
+  `prepare` only if dependency installation needs it; npm installs with `--ignore-scripts`;
+  run tools through package scripts such as `npm run typecheck` — `npm exec`/`npx` are refused).
   Project OS validates and asks the human, then prepares dependencies, generates missing
   lockfiles and runs the checks itself — never ask the Developer or the human to do that.
 - If the objective is to plan work or create tasks (not to change the product), do not plan

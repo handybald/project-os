@@ -269,6 +269,13 @@ def _now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat()
 
 
+def _validation_reason(exc: Exception) -> str:
+    """The human-readable reason of a validation error (not pydantic's trailing help URL)."""
+    if isinstance(exc, PydValidationError) and exc.errors():
+        return str(exc.errors()[0]["msg"]).removeprefix("Value error, ")
+    return str(exc)
+
+
 def _pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -2642,14 +2649,24 @@ class Orchestrator:
             for c in (r.get("verification_components") or [])
         }
         for d in missing:
-            cand = declared.get(d) or components.npm_template(wt, d)
-            if cand is None:
-                problems.append(f"{d}/: no checks configured and none can be derived")
-                continue
-            try:
-                comp = ComponentSettings.model_validate({**cand, "path": d})
-            except (PydValidationError, ValueError) as exc:
-                problems.append(f"{d}/: proposed checks rejected ({str(exc).splitlines()[-1]})")
+            # The agents' proposal first; if it is missing or rejected, the checks derived
+            # from the component's own package.json. Either way the human authorizes them.
+            rejected: str | None = None
+            comp = None
+            for cand in (declared.get(d), components.npm_template(wt, d)):
+                if cand is None:
+                    continue
+                try:
+                    comp = ComponentSettings.model_validate({**cand, "path": d})
+                    break
+                except (PydValidationError, ValueError) as exc:
+                    rejected = rejected or _validation_reason(exc)
+            if comp is None:
+                problems.append(
+                    f"{d}/: proposed checks rejected ({rejected})"
+                    if rejected
+                    else f"{d}/: no checks configured and none can be derived"
+                )
                 continue
             proposed.append(comp.model_dump(mode="json", exclude_defaults=False))
         if problems:

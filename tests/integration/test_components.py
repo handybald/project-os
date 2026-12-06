@@ -305,8 +305,24 @@ def test_unsafe_proposal_and_underivable_component_are_incomplete(ctx: Ctx) -> N
     assert go(orch, rid) == RunStatus.BLOCKED
     err = ctx.app.store.get_run(rid)["error"]
     assert "verification incomplete" in err and "rejected" in err
+    assert "'curl' is not an allowed component executable" in err  # the reason, not a help URL
     assert "pos components add demo" in err
     assert any(v.get("incomplete") for v in cp_of(ctx, rid).verification)
+
+
+def test_rejected_proposal_falls_back_to_package_scripts(ctx: Ctx) -> None:
+    pkg = json.dumps({"scripts": {"typecheck": "tsc --noEmit", "test": "node --test"}})
+    ctx.scenario(
+        {
+            "plan": [proposal([["npm", "exec", "tsc"]])],
+            "implementation": dev({"svc/package.json": pkg}),
+        }
+    )
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Add svc")
+    assert go(orch, rid) == RunStatus.AWAITING_DECISION
+    d = orch.decisions.get(str(cp_of(ctx, rid).pending_decision_id))
+    assert "npm run typecheck" in d.context and "npm exec" not in d.context
 
 
 # ------------------------------------------------------------ recovery
