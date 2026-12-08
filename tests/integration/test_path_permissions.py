@@ -168,6 +168,21 @@ def test_plan_requesting_prohibited_path_blocks_without_developer(ctx: Ctx) -> N
     assert dev_calls(ctx, rid) == 0
 
 
+def test_human_resume_drops_ungrantable_request_instead_of_blocking_again(ctx: Ctx) -> None:
+    ctx.scenario({"plan": plan("/abs/repo/.git", CI), "implementation": dev({"a.py": "x = 1\n"})})
+    orch = Orchestrator(ctx.app)
+    rid = orch.create_run("demo", "fast", objective="Needs git history")
+    assert go(orch, rid) == RunStatus.BLOCKED
+    assert "not a relative repository path" in ctx.app.store.get_run(rid)["error"]
+    orch.resume_from(rid, "implementation", actor="owner")
+    # The ungrantable request is gone; the grantable one is still asked for.
+    assert go(orch, rid) == RunStatus.AWAITING_DECISION
+    d = orch.decisions.get(pending_id(ctx, rid))
+    assert CI in d.question and "/abs/repo" not in d.question
+    resumed = [a for a in ctx.app.store.audit_log() if a["action"] == "run.resume_from"]
+    assert "/abs/repo/.git" in str(resumed[-1]["detail"])
+
+
 # ------------------------------------------------------------ detected changes
 
 

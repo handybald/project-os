@@ -79,6 +79,30 @@ def active_paths(
     return {g["path"] for g in grants if is_active(g)}
 
 
+def drop_ungrantable(last_results: dict[str, dict[str, Any]], mgmt_dir: str) -> list[str]:
+    """Remove declared path requests that can never be granted (absolute, outside the
+    repository, patterns, prohibited). Used when a human resumes a run that was blocked by
+    them: the stale request must not block every later attempt. Changes the agent actually
+    makes to such paths are still caught after the step. Returns the dropped paths."""
+    dropped: list[str] = []
+    for r in last_results.values():
+        if r.get("role") not in ("manager", "architect"):
+            continue
+        keep = []
+        for item in r.get("required_path_permissions") or []:
+            try:
+                ok = path_policy(normalize(str(item.get("path", ""))), mgmt_dir) != "prohibited"
+            except ValidationError:
+                ok = False
+            if ok:
+                keep.append(item)
+            else:
+                dropped.append(str(item.get("path", "")))
+        if r.get("required_path_permissions"):
+            r["required_path_permissions"] = keep
+    return dropped
+
+
 def requested(last_results: dict[str, dict[str, Any]]) -> list[dict[str, str]]:
     """Protected-path permissions declared by the plan (manager/architect results)."""
     out: dict[str, dict[str, str]] = {}

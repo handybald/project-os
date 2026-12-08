@@ -580,6 +580,9 @@ class Orchestrator:
             return f"queued at {state}: permission request for protected paths (work kept)"
         if accept_secrets:
             cp.accepted_secrets = self._accept_secret_findings(run_id, cp, actor)
+        # Requests for paths that can never be granted (e.g. the repository's .git) blocked
+        # the run; the human resumed it anyway, so they must not block it again.
+        dropped = pperm.drop_ungrantable(cp.last_results, proj.config.project.management_dir)
         cp.state, cp.in_flight, cp.block_reason, cp.pending_decision_id = state, None, None, None
         # A human's explicit go-ahead restarts the loop limits (work and history are kept).
         cp.repair_iterations, cp.review_iterations, cp.state_reviews = 0, 0, {}
@@ -597,7 +600,7 @@ class Orchestrator:
             action="run.resume_from",
             target=run_id,
             allowed=True,
-            detail={"from": stopped, "to": state},
+            detail={"from": stopped, "to": state, "dropped_path_requests": dropped},
         )
         self._emit("run.resumed", self.store.get_run(run_id), f"{run_id} resumed at {state}")
         return f"queued at {state}" + (f"; {restored}" if restored else "")
