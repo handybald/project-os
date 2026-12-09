@@ -2645,10 +2645,11 @@ class Orchestrator:
             return None
         proposed: list[dict[str, Any]] = []
         problems: list[str] = []
+        notes: list[str] = []
         declared = {
             str(c.get("path", "")).strip("/"): c
             for r in cp.last_results.values()
-            if r.get("role") in ("manager", "architect")
+            if r.get("role") in ("manager", "architect", "developer")
             for c in (r.get("verification_components") or [])
         }
         for d in missing:
@@ -2671,6 +2672,13 @@ class Orchestrator:
                     else f"{d}/: no checks configured and none can be derived"
                 )
                 continue
+            if rejected:
+                # Shown to the human so a dropped check (e.g. a render smoke test) is visible.
+                notes.append(
+                    f"{d}/: the agents' proposed checks were rejected ({rejected}); these are "
+                    "derived from package.json instead. Fix the proposal or configure the "
+                    f"component with `pos components add {proj.id} ...` to run other checks."
+                )
             proposed.append(comp.model_dump(mode="json", exclude_defaults=False))
         if problems:
             cp.unverified = True
@@ -2690,10 +2698,15 @@ class Orchestrator:
                 f"`pos components add {proj.id} <name> --path <dir> --test '[...]'`, then "
                 f"`pos resume {run['id']} --from {state}`"
             )
-        return self._ask_components(run, proj, cp, proposed)
+        return self._ask_components(run, proj, cp, proposed, notes)
 
     def _ask_components(
-        self, run: dict[str, Any], proj: ProjectHandle, cp: Checkpoint, comps: list[dict[str, Any]]
+        self,
+        run: dict[str, Any],
+        proj: ProjectHandle,
+        cp: Checkpoint,
+        comps: list[dict[str, Any]],
+        notes: list[str] | None = None,
     ) -> tuple[str, str]:
         names = ", ".join(f"{c['path']}/" for c in comps)
         reviews = []
@@ -2712,6 +2725,7 @@ class Orchestrator:
         context = (
             "\n\n".join(components.describe(c) for c in comps)
             + ("\n\nManifest review:\n" + "\n".join(reviews) if reviews else "")
+            + ("\n\n" + "\n".join(notes) if notes else "")
             + "\n\nProject OS runs these itself in the run's worktree (no agent). Network only "
             "for lockfile/prepare steps; credentials removed; dependency install scripts "
             "disabled (--ignore-scripts); never deploys or publishes. A generated lockfile "

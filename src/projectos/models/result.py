@@ -208,6 +208,10 @@ def result_json_schema() -> dict[str, Any]:
             },
             "verification_components": {
                 "type": "array",
+                "description": (
+                    "Checks for a new separately built part: argv arrays; run tools through "
+                    "package scripts (npm run X) or node <file>; npx/npm exec are refused."
+                ),
                 "items": {
                     "type": "object",
                     "additionalProperties": False,

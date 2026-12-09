@@ -322,7 +322,8 @@ def test_rejected_proposal_falls_back_to_package_scripts(ctx: Ctx) -> None:
     rid = orch.create_run("demo", "fast", objective="Add svc")
     assert go(orch, rid) == RunStatus.AWAITING_DECISION
     d = orch.decisions.get(str(cp_of(ctx, rid).pending_decision_id))
-    assert "npm run typecheck" in d.context and "npm exec" not in d.context
+    assert "npm run typecheck" in d.context
+    assert "proposed checks were rejected (npm exec runs downloaded packages" in d.context
 
 
 # ------------------------------------------------------------ recovery
